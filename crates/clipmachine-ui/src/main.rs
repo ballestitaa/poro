@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 #[allow(dead_code)]
 #[path = "../../clipmachine-player/src/theme.rs"]
 mod theme;
-use theme::{action_button, ic, icon, paint_icon, Kind, ACCENT, BG, CARD, FIELD, MUTED, ON_ACCENT, PANEL, SELECTED, TEXT};
+use theme::{action_button, anim, ic, icon, logo_texture, mix, paint_icon, paint_logo, window_icon, Kind, ACCENT, BG, CARD, FIELD, MUTED, ON_ACCENT, PANEL, SELECTED, TEXT};
 
 /// Código de salida que la bandeja interpreta como "guardado, recarga".
 const EXIT_SAVED: i32 = 10;
@@ -66,6 +66,9 @@ impl Section {
 }
 
 struct App {
+    logo: egui::TextureHandle,
+    section_since: std::time::Instant,
+    shown_section: Section,
     section: Section,
     path: PathBuf,
     cfg: Config,
@@ -102,9 +105,12 @@ fn running_exes() -> Vec<String> {
 }
 
 impl App {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, logo: egui::TextureHandle) -> Self {
         let cfg = Config::load(&path).unwrap_or_default();
         Self {
+            logo,
+            section_since: std::time::Instant::now(),
+            shown_section: Section::Clips,
             section: Section::Clips,
             path,
             cfg,
@@ -151,12 +157,15 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) {
             *on = !*on;
             resp.mark_changed();
         }
-        let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let t = anim(ui.ctx(), (resp.id, "on"), *on, 0.18);
+        let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.12);
+        if (t > 0.0 && t < 1.0) || (hover > 0.0 && hover < 1.0) {
+            ui.ctx().request_repaint();
+        }
         let off = Color32::from_rgb(62, 62, 68);
-        let lerp = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
-        ui.painter().rect_filled(rect, 11.0, Color32::from_rgb(lerp(off.r(), ACCENT.r()), lerp(off.g(), ACCENT.g()), lerp(off.b(), ACCENT.b())));
+        ui.painter().rect_filled(rect, 11.0, mix(mix(off, Color32::from_rgb(78, 78, 86), hover), ACCENT, t));
         let x = rect.min.x + 11.0 + t * (rect.width() - 22.0);
-        ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0, if *on { ON_ACCENT } else { Color32::WHITE });
+        ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0 + 1.0 * hover, mix(Color32::WHITE, ON_ACCENT, t));
         ui.label(RichText::new(label).color(TEXT));
     });
 }
@@ -171,11 +180,17 @@ fn quality_cards(ui: &mut egui::Ui, bitrate_bps: &mut u32) {
         for (name, m) in QUALITY {
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 74.0), egui::Sense::click());
             let selected = mbps == m;
+            let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
+            let sel = anim(ui.ctx(), (resp.id, "sel"), selected, 0.2);
+            if (hover > 0.0 && hover < 1.0) || (sel > 0.0 && sel < 1.0) {
+                ui.ctx().request_repaint();
+            }
+            let rect = rect.translate(egui::vec2(0.0, -2.0 * hover));
             let p = ui.painter();
-            p.rect_filled(rect, 10.0, if selected { SELECTED } else if resp.hovered() { Color32::from_rgb(32, 32, 35) } else { FIELD });
-            if selected {
-                p.rect_stroke(rect, 10.0, Stroke::new(1.5_f32, Color32::WHITE), egui::StrokeKind::Inside);
-                paint_icon(p, rect.right_top() + egui::vec2(-16.0, 16.0), "\u{E73E}", 14.0, ACCENT);
+            p.rect_filled(rect, 10.0, mix(mix(FIELD, Color32::from_rgb(46, 46, 52), hover), SELECTED, sel));
+            if sel > 0.0 {
+                p.rect_stroke(rect, 10.0, Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(sel)), egui::StrokeKind::Inside);
+                paint_icon(p, rect.right_top() + egui::vec2(-16.0, 16.0), "\u{E73E}", 14.0 * sel, ACCENT);
             }
             let (title, detail) = name.split_once(" · ").unwrap_or((name, ""));
             p.text(rect.min + egui::vec2(14.0, 16.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(15.0), Color32::WHITE);
@@ -272,23 +287,31 @@ impl eframe::App for App {
 
         egui::SidePanel::left("nav").exact_width(250.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let (logo, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                ui.painter().circle_filled(logo.center(), 15.0, ACCENT);
-                ui.painter().text(logo.center(), egui::Align2::CENTER_CENTER, "P", egui::FontId::proportional(17.0), ON_ACCENT);
+                let (logo, lresp) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                let hover = anim(ctx, "logo-hover", lresp.hovered(), 0.18);
+                if hover > 0.0 && hover < 1.0 {
+                    ctx.request_repaint();
+                }
+                let size = 32.0 + 4.0 * hover;
+                paint_logo(ui.painter(), &self.logo, egui::Rect::from_center_size(logo.center(), egui::vec2(size, size)));
                 ui.label(RichText::new("Ajustes").size(19.0).strong().color(Color32::WHITE));
             });
             ui.add_space(14.0);
             for s in Section::ALL {
                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.0), egui::Sense::click());
                 let selected = self.section == s;
-                let p = ui.painter();
-                if selected {
-                    p.rect_filled(rect, 8.0, SELECTED);
-                } else if resp.hovered() {
-                    p.rect_filled(rect, 8.0, Color32::from_rgb(28, 28, 31));
+                let hover = anim(ctx, (resp.id, "hover"), resp.hovered(), 0.14);
+                let sel = anim(ctx, (resp.id, "sel"), selected, 0.2);
+                if (hover > 0.0 && hover < 1.0) || (sel > 0.0 && sel < 1.0) {
+                    ctx.request_repaint();
                 }
-                paint_icon(p, rect.left_center() + egui::vec2(22.0, 0.0), s.glyph(), 16.0, if selected { ACCENT } else { MUTED });
-                p.text(rect.left_center() + egui::vec2(44.0, 0.0), egui::Align2::LEFT_CENTER, s.title(), egui::FontId::proportional(15.0), if selected { Color32::WHITE } else { Color32::from_rgb(200, 200, 208) });
+                let p = ui.painter();
+                p.rect_filled(rect, 8.0, mix(mix(PANEL, Color32::from_rgb(28, 28, 31), hover), SELECTED, sel));
+                if sel > 0.0 {
+                    p.rect_filled(egui::Rect::from_center_size(rect.left_center() + egui::vec2(3.0, 0.0), egui::vec2(3.0, 20.0 * sel)), 2.0, ACCENT);
+                }
+                paint_icon(p, rect.left_center() + egui::vec2(22.0 + 2.0 * sel, 0.0), s.glyph(), 16.0, mix(MUTED, ACCENT, sel.max(hover * 0.6)));
+                p.text(rect.left_center() + egui::vec2(44.0 + 2.0 * sel, 0.0), egui::Align2::LEFT_CENTER, s.title(), egui::FontId::proportional(15.0), mix(Color32::from_rgb(200, 200, 208), Color32::WHITE, sel));
                 if resp.clicked() {
                     self.section = s;
                 }
@@ -301,7 +324,18 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(40, 24))).show(ctx, |ui| {
+            if self.section != self.shown_section {
+                self.shown_section = self.section;
+                self.section_since = std::time::Instant::now();
+            }
+            let t = (self.section_since.elapsed().as_secs_f32() / 0.22).min(1.0);
+            let fade = egui::emath::easing::cubic_out(t);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            ui.set_opacity(fade);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space((1.0 - fade) * 12.0);
                 ui.vertical_centered(|ui| {
                     ui.label(icon(self.section.glyph(), 40.0, Color32::from_rgb(200, 200, 208)));
                     ui.label(RichText::new(self.section.title()).size(24.0).strong().color(Color32::WHITE));
@@ -513,7 +547,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Poro — Ajustes")
             .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([900.0, 560.0]),
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -522,7 +557,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::setup(&cc.egui_ctx);
             cc.egui_ctx.style_mut(|s| s.spacing.slider_width = 220.0);
-            Ok(Box::new(App::new(path)))
+            Ok(Box::new(App::new(path, logo_texture(&cc.egui_ctx))))
         }),
     )
 }

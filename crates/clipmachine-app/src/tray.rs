@@ -161,27 +161,15 @@ fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst[n] = 0;
 }
 
-/// Círculo de color con borde oscuro, 32x32 BGRA; evita tener que llevar un `.ico`.
-fn make_icon(r: u8, g: u8, b: u8) -> HICON {
+const TRAY_ON: &[u8] = include_bytes!("../../../assets/tray_on.bgra");
+const TRAY_OFF: &[u8] = include_bytes!("../../../assets/tray_off.bgra");
+
+/// Icono de la bandeja a partir del logo (32x32 BGRA, generado con `assets/generar_iconos.py`).
+/// Grabando va a color; sin grabar, en grises y más oscuro.
+fn make_icon(bgra: &[u8]) -> HICON {
     const N: i32 = 32;
-    let mut xor = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            let d = (((x - 15) * (x - 15) + (y - 15) * (y - 15)) as f32).sqrt();
-            let px = if d <= 11.0 {
-                [b, g, r, 255]
-            } else if d <= 14.0 {
-                [30, 30, 30, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            xor.extend_from_slice(&px);
-        }
-    }
     let and = vec![0u8; (N * N / 8) as usize];
-    unsafe {
-        CreateIcon(None, N, N, 1, 32, and.as_ptr(), xor.as_ptr()).unwrap_or_default()
-    }
+    unsafe { CreateIcon(None, N, N, 1, 32, and.as_ptr(), bgra.as_ptr()).unwrap_or_default() }
 }
 
 impl App {
@@ -589,8 +577,8 @@ fn main() {
             config_path,
             config,
             recorder: None,
-            icon_on: make_icon(220, 40, 40),
-            icon_off: make_icon(130, 130, 130),
+            icon_on: make_icon(TRAY_ON),
+            icon_off: make_icon(TRAY_OFF),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             hotkey_ok: false,
             game: {

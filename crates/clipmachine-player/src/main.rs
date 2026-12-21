@@ -20,8 +20,9 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use audio::{db_to_gain, Output, Shared, Track, PEAK_BINS};
 use library::{Clip, Library};
 use theme::{
-    action_button, ic, icon, paint_icon, Kind, ACCENT, BG, CARD, CARD_HOVER, DANGER, FIELD, GOOD,
-    MUTED, ON_ACCENT, PANEL, RAIL, SELECTED, STAR, TEXT,
+    action_button, anim, ic, icon, logo_texture, mix, paint_icon, paint_logo, window_icon, Kind,
+    ACCENT, ACCENT_HOVER, BG, CARD, CARD_HOVER, DANGER, FIELD, GOOD, MUTED, ON_ACCENT, PANEL,
+    RAIL, SELECTED, STAR, TEXT,
 };
 use video::{Cmd, Video};
 
@@ -96,6 +97,11 @@ struct App {
     last_status: std::time::Instant,
     status: Status,
     settings_child: Option<std::process::Child>,
+    logo: egui::TextureHandle,
+    /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
+    view: (Page, Option<String>),
+    view_since: std::time::Instant,
+    fade: f32,
 }
 
 fn time_text(us: u64) -> String {
@@ -362,13 +368,11 @@ impl App {
 fn play_button(ui: &mut egui::Ui, playing: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
     let c = rect.center();
-    let fill = if resp.hovered() {
-        Color32::from_rgb(208, 255, 80)
-    } else {
-        ACCENT
-    };
+    let t = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
+    let down = anim(ui.ctx(), (resp.id, "down"), resp.is_pointer_button_down_on(), 0.08);
+    let radius = 23.0 + 2.5 * t - 2.0 * down;
     let p = ui.painter();
-    p.circle_filled(c, 23.0, fill);
+    p.circle_filled(c, radius, mix(ACCENT, ACCENT_HOVER, t));
     if playing {
         for dx in [-6.0_f32, 2.0] {
             p.rect_filled(
@@ -658,18 +662,32 @@ enum DetailAction {
 }
 
 /// Tarjeta de un clip: miniatura con duración, estrella de favorito, nombre y metadatos.
-fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32) -> CardAction {
+fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32, index: usize) -> CardAction {
     let thumb_h = (w - 16.0) * 9.0 / 16.0;
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(w, thumb_h + 16.0 + 54.0), egui::Sense::click());
     let hovered = resp.hovered();
-    let painter = ui.painter().clone();
-    painter.rect_filled(rect, 10.0, if hovered { CARD_HOVER } else { CARD });
-    if hovered {
+    // Aparición: cada tarjeta se desvanece y sube un poco, escalonadas por posición.
+    let now = ui.input(|i| i.time);
+    let born = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(resp.id.with("born"), || now));
+    let appear = ((now - born - (index.min(10) as f64) * 0.035) / 0.32).clamp(0.0, 1.0) as f32;
+    let appear = egui::emath::easing::cubic_out(appear);
+    if appear < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let t = anim(ui.ctx(), (resp.id, "hover"), hovered, 0.16);
+    if t > 0.0 && t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    let rect = rect.translate(egui::vec2(0.0, (1.0 - appear) * 14.0 - 3.0 * t));
+    let mut painter = ui.painter().clone();
+    painter.set_opacity(appear);
+    painter.rect_filled(rect, 10.0, mix(CARD, CARD_HOVER, t));
+    if t > 0.0 {
         painter.rect_stroke(
             rect,
             10.0,
-            Stroke::new(1.5_f32, ACCENT),
+            Stroke::new(1.5_f32, ACCENT.gamma_multiply(t)),
             egui::StrokeKind::Inside,
         );
     }
@@ -678,9 +696,16 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32) -> CardActi
         egui::vec2(w - 16.0, thumb_h),
     );
     match &clip.thumb {
-        Some(t) => egui::Image::new((t.id(), thumb.size()))
-            .corner_radius(8.0)
-            .paint_at(ui, thumb),
+        Some(tex) => {
+            // La miniatura se acerca un poco al pasar el ratón.
+            let z = 0.035 * t;
+            let uv = egui::Rect::from_min_max(egui::pos2(z, z), egui::pos2(1.0 - z, 1.0 - z));
+            painter.add(egui::epaint::RectShape::filled(
+                thumb,
+                8.0,
+                Color32::WHITE,
+            ).with_texture(tex.id(), uv));
+        }
         None => {
             painter.rect_filled(thumb, 8.0, FIELD);
             paint_icon(
@@ -718,11 +743,12 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32) -> CardActi
         ui.id().with(("star", &clip.path)),
         egui::Sense::click(),
     );
+    let star_t = anim(ui.ctx(), (resp.id, "star"), star_resp.hovered(), 0.12);
     if favorite || hovered {
         painter.circle_filled(
             star.center(),
-            16.0,
-            Color32::from_black_alpha(if star_resp.hovered() { 220 } else { 150 }),
+            16.0 + 2.0 * star_t,
+            Color32::from_black_alpha((150.0 + 70.0 * star_t) as u8),
         );
         paint_icon(
             &painter,
@@ -787,29 +813,28 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32) -> CardActi
 /// Botón redondo de la barra de iconos de la izquierda.
 fn rail_button(ui: &mut egui::Ui, glyph: &str, selected: bool, tip: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
+    let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
+    let sel = anim(ui.ctx(), (resp.id, "sel"), selected, 0.2);
+    if hover > 0.0 && hover < 1.0 || sel > 0.0 && sel < 1.0 {
+        ui.ctx().request_repaint();
+    }
     let p = ui.painter();
-    if selected {
-        p.circle_filled(rect.center(), 23.0, SELECTED);
+    let c = rect.center();
+    p.circle_filled(c, 23.0 * (0.8 + 0.2 * hover.max(sel)), mix(RAIL, Color32::from_rgb(28, 28, 31), hover));
+    if sel > 0.0 {
+        p.circle_filled(c, 23.0 * sel, SELECTED);
         p.circle_stroke(
-            rect.center(),
-            23.0,
-            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 98)),
+            c,
+            23.0 * sel,
+            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 98).gamma_multiply(sel)),
         );
-    } else if resp.hovered() {
-        p.circle_filled(rect.center(), 23.0, Color32::from_rgb(26, 26, 29));
     }
     paint_icon(
         p,
-        rect.center(),
+        c,
         glyph,
-        20.0,
-        if selected {
-            Color32::WHITE
-        } else if resp.hovered() {
-            TEXT
-        } else {
-            MUTED
-        },
+        20.0 + 1.5 * hover,
+        mix(mix(MUTED, TEXT, hover), Color32::WHITE, sel),
     );
     resp.on_hover_text(tip).clicked()
 }
@@ -824,30 +849,43 @@ fn nav_row(
 ) -> bool {
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-    let p = ui.painter();
-    if selected {
-        p.rect_filled(rect, 8.0, SELECTED);
-    } else if resp.hovered() {
-        p.rect_filled(rect, 8.0, Color32::from_rgb(28, 28, 31));
+    let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
+    let sel = anim(ui.ctx(), (resp.id, "sel"), selected, 0.2);
+    if hover > 0.0 && hover < 1.0 || sel > 0.0 && sel < 1.0 {
+        ui.ctx().request_repaint();
     }
-    let color = if selected {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(200, 200, 208)
-    };
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        8.0,
+        mix(
+            mix(PANEL, Color32::from_rgb(28, 28, 31), hover),
+            SELECTED,
+            sel,
+        ),
+    );
+    // Barra blanca a la izquierda que crece al seleccionar.
+    if sel > 0.0 {
+        let h = 18.0 * sel;
+        p.rect_filled(
+            egui::Rect::from_center_size(
+                rect.left_center() + egui::vec2(3.0, 0.0),
+                egui::vec2(3.0, h),
+            ),
+            2.0,
+            ACCENT,
+        );
+    }
+    let color = mix(Color32::from_rgb(200, 200, 208), Color32::WHITE, sel);
     paint_icon(
         p,
-        rect.left_center() + egui::vec2(20.0, 0.0),
+        rect.left_center() + egui::vec2(20.0 + 2.0 * sel, 0.0),
         glyph,
         16.0,
-        if selected { ACCENT } else { MUTED },
+        mix(MUTED, ACCENT, sel.max(hover * 0.6)),
     );
-    p.with_clip_rect(
-        rect.shrink2(egui::vec2(0.0, 0.0))
-            .with_max_x(rect.max.x - 40.0),
-    )
-    .text(
-        rect.left_center() + egui::vec2(40.0, 0.0),
+    p.with_clip_rect(rect.with_max_x(rect.max.x - 40.0)).text(
+        rect.left_center() + egui::vec2(40.0 + 2.0 * sel, 0.0),
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(14.5),
@@ -905,15 +943,18 @@ impl App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (logo, _) =
-                        ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                    ui.painter().circle_filled(logo.center(), 17.0, ACCENT);
-                    ui.painter().text(
-                        logo.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "P",
-                        egui::FontId::proportional(19.0),
-                        ON_ACCENT,
+                    let (logo, lresp) =
+                        ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
+                    let hover = anim(ctx, "logo-hover", lresp.hovered(), 0.18);
+                    if hover > 0.0 && hover < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    // El poro se agranda un poco al pasar el ratón.
+                    let size = 34.0 + 5.0 * hover;
+                    paint_logo(
+                        ui.painter(),
+                        &self.logo,
+                        egui::Rect::from_center_size(logo.center(), egui::vec2(size, size)),
                     );
                     ui.add_space(6.0);
                     if self.page == Page::Detail {
@@ -930,7 +971,14 @@ impl App {
                         (DANGER, "Sin grabar")
                     };
                     ui.label(icon(ic::GAME, 18.0, MUTED));
-                    ui.label(RichText::new("●").size(11.0).color(dot));
+                    // Punto de estado: si graba, late suavemente.
+                    let pulse = if self.status.tray_running {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        0.65 + 0.35 * (ctx.input(|i| i.time) as f32 * 3.2).sin()
+                    } else {
+                        1.0
+                    };
+                    ui.label(RichText::new("●").size(11.0).color(dot.gamma_multiply(pulse)));
                     ui.label(
                         RichText::new(text)
                             .size(14.0)
@@ -1158,6 +1206,7 @@ impl App {
             (_, Some(g)) => g.clone(),
             _ => "Todos los clips".to_string(),
         };
+        let fade = self.fade;
         let needle = self.search.trim().to_lowercase();
         let visible: Vec<usize> = (0..self.lib.clips.len())
             .filter(|&i| {
@@ -1180,6 +1229,8 @@ impl App {
                 bottom: 0,
             }))
             .show(ctx, |ui| {
+                ui.set_opacity(fade);
+                ui.add_space((1.0 - fade) * 10.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(&title)
@@ -1260,6 +1311,7 @@ impl App {
                                 None => groups.push((g.clone(), vec![i])),
                             }
                         }
+                        let mut n = 0;
                         for (game, idxs) in &groups {
                             ui.horizontal(|ui| {
                                 ui.label(icon(
@@ -1284,7 +1336,8 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for &i in row {
                                         let c = &self.lib.clips[i];
-                                        match clip_card(ui, c, self.lib.is_favorite(&c.path), w) {
+                                        n += 1;
+                                        match clip_card(ui, c, self.lib.is_favorite(&c.path), w, n) {
                                             CardAction::Open => open = Some(c.path.clone()),
                                             CardAction::Favorite => toggle = Some(c.path.clone()),
                                             CardAction::None => {}
@@ -1312,6 +1365,7 @@ impl App {
     fn detail_page(&mut self, ctx: &egui::Context) {
         let mut seek_to: Option<u64> = None;
         let mut action = DetailAction::None;
+        let fade = self.fade;
         let Some(l) = &mut self.loaded else {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
@@ -1533,6 +1587,7 @@ impl App {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
+                ui.set_opacity(fade);
                 if let Some(t) = &l.texture {
                     let avail = ui.available_size();
                     let ratio = l.clip.width as f32 / l.clip.height.max(1) as f32;
@@ -1772,6 +1827,18 @@ impl eframe::App for App {
             self.back();
         }
 
+        // Fundido de entrada cada vez que cambia la vista (página o juego filtrado).
+        let view = (self.page, self.game_filter.clone());
+        if view != self.view {
+            self.view = view;
+            self.view_since = std::time::Instant::now();
+        }
+        let t = (self.view_since.elapsed().as_secs_f32() / 0.22).min(1.0);
+        self.fade = egui::emath::easing::cubic_out(t);
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+
         self.top_bar(ctx);
         self.rail(ctx);
         match self.page {
@@ -1845,7 +1912,8 @@ fn main() -> eframe::Result {
             .with_title("Poro — Clips")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([980.0, 600.0])
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native(
@@ -1885,6 +1953,10 @@ fn main() -> eframe::Result {
                     voice: None,
                 },
                 settings_child: None,
+                logo: logo_texture(&cc.egui_ctx),
+                view: (Page::Library, None),
+                view_since: std::time::Instant::now(),
+                fade: 1.0,
             };
             app.refresh_status();
             if let Some(p) = arg.filter(|p| p.exists()) {

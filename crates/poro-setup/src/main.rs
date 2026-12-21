@@ -22,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMA
 
 const PAYLOAD: &[u8] = include_bytes!("../payload.bin");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const ACCENT: Color32 = Color32::from_rgb(255, 99, 71);
+const ACCENT: Color32 = Color32::from_rgb(244, 246, 250);
+const ON_ACCENT: Color32 = Color32::from_rgb(14, 16, 22);
+const LOGO: &[u8] = include_bytes!("../../../assets/poro.png");
 const PROCESSES: [&str; 4] = ["poro.exe", "poro-settings.exe", "poro-hub.exe", "poro-player.exe"];
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Poro";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -264,7 +266,18 @@ enum Stage {
     Done,
 }
 
+/// Decodifica el logo (PNG RGBA de 256x256) para la ventana y la cabecera.
+fn logo_rgba() -> (Vec<u8>, u32, u32) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(LOGO)).read_info().expect("logo válido");
+    let mut buf = vec![0; reader.output_buffer_size().expect("tamaño del logo")];
+    let info = reader.next_frame(&mut buf).expect("logo válido");
+    buf.truncate(info.buffer_size());
+    (buf, info.width, info.height)
+}
+
 struct Setup {
+    logo: egui::TextureHandle,
+    shown: std::time::Instant,
     dir: String,
     desktop_icon: bool,
     autostart: bool,
@@ -299,7 +312,8 @@ fn style(ctx: &egui::Context) {
     v.panel_fill = Color32::from_rgb(20, 22, 29);
     v.widgets.inactive.bg_fill = Color32::from_rgb(43, 47, 60);
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 60);
-    v.selection.bg_fill = ACCENT;
+    v.selection.bg_fill = Color32::from_rgb(86, 92, 108);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
     ctx.set_visuals(v);
     ctx.style_mut(|s| s.spacing.item_spacing = egui::vec2(10.0, 10.0));
 }
@@ -310,10 +324,19 @@ impl eframe::App for Setup {
             self.stage = Stage::Done;
         }
         egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(28)).fill(Color32::from_rgb(20, 22, 29))).show(ctx, |ui| {
+            // Entrada suave: el logo aparece con un pequeño rebote y el texto se desvanece.
+            let t = (self.shown.elapsed().as_secs_f32() / 0.45).min(1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            ui.set_opacity(ease);
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                ui.painter().circle_filled(r.center(), 9.0, ACCENT);
-                ui.label(RichText::new("Poro").size(30.0).strong().color(Color32::WHITE));
+                let size = 46.0 * (0.7 + 0.3 * ease);
+                let (r, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
+                let img = egui::Rect::from_center_size(r.center(), egui::vec2(size, size));
+                ui.painter().image(self.logo.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                ui.label(RichText::new("Poro").size(32.0).strong().color(Color32::WHITE));
             });
             ui.label(RichText::new("Graba tus mejores momentos: un atajo y el clip se guarda.").color(Color32::from_rgb(150, 156, 172)));
             ui.add_space(14.0);
@@ -351,7 +374,7 @@ impl eframe::App for Setup {
                     ui.add_space(8.0);
                     ui.label(RichText::new(if self.existing.is_some() { "Poro se cerrará un momento para actualizarse." } else { "Las pistas de audio y la carpeta de clips se configuran después, desde Ajustes." }).size(12.5).color(Color32::from_rgb(150, 156, 172)));
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
-                        if ui.add(egui::Button::new(RichText::new(match &self.existing { None => "Instalar", Some(e) if version_key(&e.version) < version_key(VERSION) => "Actualizar", Some(_) => "Reinstalar" }).strong().color(Color32::WHITE)).fill(ACCENT).corner_radius(8.0).min_size(egui::vec2(140.0, 36.0))).clicked() {
+                        if ui.add_sized(egui::vec2(140.0, 36.0), egui::Button::new(RichText::new(match &self.existing { None => "Instalar", Some(e) if version_key(&e.version) < version_key(VERSION) => "Actualizar", Some(_) => "Reinstalar" }).strong().color(ON_ACCENT)).fill(ACCENT).corner_radius(8.0)).clicked() {
                             self.start(ctx);
                         }
                     });
@@ -369,11 +392,11 @@ impl eframe::App for Setup {
                             ui.label("Aparecerá un icono en la bandeja de Windows (junto al reloj). F9 guarda un clip.");
                             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                                 ui.horizontal(|ui| {
-                                    if ui.add(egui::Button::new(RichText::new("Abrir Poro").strong().color(Color32::WHITE)).fill(ACCENT).corner_radius(8.0).min_size(egui::vec2(130.0, 36.0))).clicked() {
+                                    if ui.add_sized(egui::vec2(130.0, 36.0), egui::Button::new(RichText::new("Abrir Poro").strong().color(ON_ACCENT)).fill(ACCENT).corner_radius(8.0)).clicked() {
                                         let _ = Command::new(PathBuf::from(self.dir.trim()).join("poro.exe")).current_dir(self.dir.trim()).spawn();
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
-                                    if ui.add(egui::Button::new("Cerrar").corner_radius(8.0).min_size(egui::vec2(100.0, 36.0))).clicked() {
+                                    if ui.add_sized(egui::vec2(100.0, 36.0), egui::Button::new("Cerrar").corner_radius(8.0)).clicked() {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                     }
                                 });
@@ -424,8 +447,13 @@ fn main() -> eframe::Result {
         std::process::exit(code);
     }
     let title = if detect_existing().is_some() { format!("Actualizar Poro a la {VERSION}") } else { format!("Instalar Poro {VERSION}") };
+    let (rgba, iw, ih) = logo_rgba();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title(title).with_inner_size([560.0, 440.0]).with_resizable(false),
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([560.0, 440.0])
+            .with_resizable(false)
+            .with_icon(egui::IconData { rgba, width: iw, height: ih }),
         ..Default::default()
     };
     eframe::run_native(
@@ -434,7 +462,11 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             style(&cc.egui_ctx);
             let existing = detect_existing();
+            let (rgba, lw, lh) = logo_rgba();
+            let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([lw as usize, lh as usize], &rgba), egui::TextureOptions::LINEAR);
             Ok(Box::new(Setup {
+                logo,
+                shown: std::time::Instant::now(),
                 dir: existing.as_ref().map_or_else(default_dir, |e| e.dir.clone()).to_string_lossy().into_owned(),
                 desktop_icon: existing.as_ref().is_none_or(|e| e.desktop_icon),
                 autostart: existing.as_ref().is_some_and(|e| e.autostart),

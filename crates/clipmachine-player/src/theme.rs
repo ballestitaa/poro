@@ -1,5 +1,6 @@
-//! Aspecto del hub: negro casi puro, paneles grises muy oscuros, un solo acento verde lima
+//! Aspecto del hub: negro casi puro, paneles grises muy oscuros, un solo acento blanco
 //! para la acción principal y los estados activos, e iconos de la fuente Segoe Fluent Icons.
+//! También lleva el logo (el poro) y los ayudantes de animación que usan el hub y los ajustes.
 
 use std::sync::Arc;
 
@@ -14,8 +15,9 @@ pub const FIELD: Color32 = Color32::from_rgb(38, 38, 42);
 pub const SELECTED: Color32 = Color32::from_rgb(44, 44, 49);
 pub const MUTED: Color32 = Color32::from_rgb(142, 142, 150);
 pub const TEXT: Color32 = Color32::from_rgb(236, 236, 240);
-pub const ACCENT: Color32 = Color32::from_rgb(190, 242, 52);
-pub const ON_ACCENT: Color32 = Color32::from_rgb(14, 18, 4);
+pub const ACCENT: Color32 = Color32::from_rgb(244, 246, 250);
+pub const ACCENT_HOVER: Color32 = Color32::WHITE;
+pub const ON_ACCENT: Color32 = Color32::from_rgb(14, 16, 22);
 pub const DANGER: Color32 = Color32::from_rgb(244, 98, 98);
 pub const STAR: Color32 = Color32::from_rgb(255, 200, 40);
 pub const GOOD: Color32 = Color32::from_rgb(120, 220, 110);
@@ -38,6 +40,52 @@ pub mod ic {
     pub const EXPORT: &str = "\u{E898}";
     pub const OPEN: &str = "\u{E8E5}";
     pub const DESKTOP: &str = "\u{E7F4}";
+}
+
+const LOGO: &[u8] = include_bytes!("../../../assets/poro.png");
+
+/// Logo del poro (PNG RGBA de 256x256, ya recortado en círculo) decodificado.
+pub fn logo_rgba() -> (Vec<u8>, u32, u32) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(LOGO)).read_info().expect("logo válido");
+    let mut buf = vec![0; reader.output_buffer_size().expect("tamaño del logo")];
+    let info = reader.next_frame(&mut buf).expect("logo válido");
+    buf.truncate(info.buffer_size());
+    (buf, info.width, info.height)
+}
+
+pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let (rgba, w, h) = logo_rgba();
+    ctx.load_texture(
+        "poro-logo",
+        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+pub fn window_icon() -> egui::IconData {
+    let (rgba, width, height) = logo_rgba();
+    egui::IconData { rgba, width, height }
+}
+
+/// Pinta el logo redondo en `rect`.
+pub fn paint_logo(p: &egui::Painter, tex: &egui::TextureHandle, rect: egui::Rect) {
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    p.image(tex.id(), rect, uv, Color32::WHITE);
+}
+
+/// Valor 0..1 que sigue a `target` con una curva suave (para hover, selección, aperturas).
+pub fn anim(ctx: &egui::Context, id: impl std::hash::Hash, target: bool, secs: f32) -> f32 {
+    ctx.animate_bool_with_time_and_easing(
+        egui::Id::new(id),
+        target,
+        secs,
+        egui::emath::easing::cubic_out,
+    )
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 pub fn icon_family() -> FontFamily {
@@ -99,7 +147,7 @@ pub fn setup(ctx: &egui::Context) {
     v.panel_fill = BG;
     v.window_fill = CARD;
     v.extreme_bg_color = FIELD;
-    v.selection.bg_fill = ACCENT.gamma_multiply(0.55);
+    v.selection.bg_fill = Color32::from_rgb(86, 92, 108);
     v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     v.hyperlink_color = ACCENT;
     v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(50, 50, 56));
@@ -117,7 +165,7 @@ pub fn setup(ctx: &egui::Context) {
     v.widgets.inactive.weak_bg_fill = FIELD;
     v.widgets.hovered.bg_fill = Color32::from_rgb(54, 54, 60);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(54, 54, 60);
-    // Los widgets pulsados se ven grises: `strong()` usa este color de texto y el verde lima
+    // Los widgets pulsados se ven grises: `strong()` usa este color de texto y el blanco
     // se reserva para la acción principal y los estados activos que pintamos nosotros.
     v.widgets.active.bg_fill = SELECTED;
     v.widgets.active.weak_bg_fill = SELECTED;
@@ -139,7 +187,8 @@ pub enum Kind {
     Danger,
 }
 
-/// Botón con icono opcional a la izquierda y texto centrado en el resto.
+/// Botón con icono opcional a la izquierda y texto centrado en el resto. Al pasar el ratón
+/// cambia de color con una transición corta y al pulsarlo se hunde un par de píxeles.
 pub fn action_button(
     ui: &mut egui::Ui,
     glyph: &str,
@@ -148,33 +197,19 @@ pub fn action_button(
     kind: Kind,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let (fill, fg) = match kind {
-        Kind::Primary => (
-            if hovered {
-                Color32::from_rgb(208, 255, 80)
-            } else {
-                ACCENT
-            },
-            ON_ACCENT,
-        ),
+    let t = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
+    let pressed = anim(ui.ctx(), (resp.id, "press"), resp.is_pointer_button_down_on(), 0.08);
+    let (base, hover, fg) = match kind {
+        Kind::Primary => (ACCENT, ACCENT_HOVER, ON_ACCENT),
         Kind::Danger => (
-            if hovered {
-                Color32::from_rgb(62, 34, 36)
-            } else {
-                Color32::from_rgb(40, 28, 30)
-            },
+            Color32::from_rgb(40, 28, 30),
+            Color32::from_rgb(66, 34, 36),
             DANGER,
         ),
-        Kind::Normal => (
-            if hovered {
-                Color32::from_rgb(54, 54, 60)
-            } else {
-                FIELD
-            },
-            TEXT,
-        ),
+        Kind::Normal => (FIELD, Color32::from_rgb(58, 58, 64), TEXT),
     };
+    let fill = mix(base, hover, t);
+    let rect = rect.shrink(pressed * 1.5);
     let p = ui.painter();
     p.rect_filled(rect, 8.0, fill);
     let font = FontId::proportional(14.0);
@@ -190,5 +225,8 @@ pub fn action_button(
         galley,
         fg,
     );
+    if t > 0.0 || pressed > 0.0 {
+        ui.ctx().request_repaint();
+    }
     resp
 }
