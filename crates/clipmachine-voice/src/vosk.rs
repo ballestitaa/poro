@@ -12,6 +12,7 @@ type ModelNew = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type ModelFree = unsafe extern "C" fn(*mut c_void);
 type RecNewGrm = unsafe extern "C" fn(*mut c_void, c_float, *const c_char) -> *mut c_void;
 type RecNew = unsafe extern "C" fn(*mut c_void, c_float) -> *mut c_void;
+type SetAlternatives = unsafe extern "C" fn(*mut c_void, c_int);
 type RecFree = unsafe extern "C" fn(*mut c_void);
 type RecAccept = unsafe extern "C" fn(*mut c_void, *const i16, c_int) -> c_int;
 type RecText = unsafe extern "C" fn(*mut c_void) -> *const c_char;
@@ -20,6 +21,9 @@ type SetLog = unsafe extern "C" fn(c_int);
 
 pub struct Recognizer {
     phrase: String,
+    /// Frases que la gramática acepta como «casi la frase» (sin la primera o sin la última
+    /// palabra, en frases de 4 o más): al hablar deprisa esas palabras se las come.
+    variants: Vec<String>,
     model: *mut c_void,
     /// Reconocedor de gramática cerrada (solo la frase y `[unk]`): barato y sensible.
     rec: *mut c_void,
@@ -95,19 +99,33 @@ fn similarity(a: &str, b: &str) -> f32 {
     1.0 - levenshtein(&a, &b) as f32 / longest as f32
 }
 
-/// Las palabras de `phrase` aparecen en `heard`, en orden y casi iguales. En frases de 5 o más
-/// palabras se tolera una fallada por cada 5.
-fn matches_fuzzy(heard: &str, phrase: &str) -> bool {
+/// Cuántas palabras de `phrase` aparecen en `heard`, en orden y parecidas (más de 0,6), y
+/// cuántas de las que faltan se parecen aunque sea un poco (0,3 o más: «dejo» por «juego»).
+fn match_score(heard: &str, phrase: &str) -> (usize, usize) {
     let words: Vec<&str> = phrase.split_whitespace().collect();
     let tokens: Vec<&str> = heard.split_whitespace().collect();
-    let (mut at, mut matched) = (0, 0);
+    let (mut at, mut matched, mut weak) = (0, 0, 0);
     for w in &words {
-        if let Some(k) = tokens[at.min(tokens.len())..].iter().position(|t| similarity(w, t) > 0.8) {
+        let rest = &tokens[at.min(tokens.len())..];
+        if let Some(k) = rest.iter().position(|t| similarity(w, t) > 0.6) {
             at += k + 1;
             matched += 1;
+        } else if rest.iter().any(|t| similarity(w, t) >= 0.3) {
+            weak += 1;
         }
     }
-    !words.is_empty() && matched >= words.len() - words.len() / 5
+    (matched, weak)
+}
+
+/// Todos los `"text"` de la respuesta (uno, o uno por hipótesis si hay alternativas).
+fn json_texts(json: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = json;
+    while let Some(i) = rest.find("\"text\"") {
+        out.push(json_field(&rest[i..], "text"));
+        rest = &rest[i + 6..];
+    }
+    out
 }
 
 /// Extrae el valor de `"clave" : "valor"` de la respuesta JSON de Vosk.
@@ -141,7 +159,14 @@ impl Recognizer {
                 return Err("no se pudo cargar el modelo de voz".into());
             }
             let words = normalize(phrase);
-            let grammar = CString::new(format!("[\"{words}\", \"[unk]\"]")).map_err(|e| e.to_string())?;
+            let tokens: Vec<&str> = words.split_whitespace().collect();
+            let mut variants = vec![words.clone()];
+            if tokens.len() >= 4 {
+                variants.push(tokens[1..].join(" "));
+                variants.push(tokens[..tokens.len() - 1].join(" "));
+            }
+            let listed: Vec<String> = variants.iter().map(|v| format!("\"{v}\"")).collect();
+            let grammar = CString::new(format!("[{}, \"[unk]\"]", listed.join(", "))).map_err(|e| e.to_string())?;
             let rec = rec_new(model, 16_000.0, grammar.as_ptr());
             if rec.is_null() {
                 let free: libloading::Symbol<ModelFree> = lib.get(b"vosk_model_free\0").map_err(|_| sym(b"vosk_model_free\0"))?;
@@ -152,8 +177,12 @@ impl Recognizer {
             if words.split_whitespace().count() >= VERIFY_FROM_WORDS {
                 let new_free: libloading::Symbol<RecNew> = lib.get(b"vosk_recognizer_new\0").map_err(|_| sym(b"vosk_recognizer_new\0"))?;
                 verifier = new_free(model, 16_000.0);
+                // Varias hipótesis: al hablar deprisa la buena suele ir de segunda o tercera.
+                if let (false, Ok(alt)) = (verifier.is_null(), lib.get::<SetAlternatives>(b"vosk_recognizer_set_max_alternatives\0")) {
+                    alt(verifier, 5);
+                }
             }
-            Ok(Self { phrase: words, model, rec, verifier, candidate: None, last_free: None, lib })
+            Ok(Self { phrase: words, variants, model, rec, verifier, candidate: None, last_free: None, lib })
         }
     }
 
@@ -174,7 +203,7 @@ impl Recognizer {
             // quitan esas marcas y basta con que la frase aparezca como palabras seguidas.
             let raw = json_field(&json, if done { "text" } else { "partial" }).replace("[unk]", " ");
             let heard = normalize(&raw);
-            let grammar_hit = contains_phrase(&heard, &self.phrase);
+            let grammar_hit = self.variants.iter().any(|v| contains_phrase(&heard, v));
             if done && !heard.is_empty() {
                 tracing::info!("voz: oí '{heard}'{}", if grammar_hit { " -> coincide" } else { "" });
             }
@@ -185,41 +214,55 @@ impl Recognizer {
                 return grammar_hit;
             }
 
-            // Frase larga: el texto libre del mismo enunciado tiene que darle la razón.
-            let free_done = accept(self.verifier, pcm.as_ptr(), pcm.len() as c_int) == 1;
+            // Frase larga: lo decide el texto libre del mismo enunciado. Vale si trae todas
+            // las palabras (aunque la gramática no lo oyera) o, si la gramática sí oyó la
+            // frase, si falta solo una palabra que al menos se parece.
             let now = Instant::now();
-            if free_done {
-                let text = normalize(&json_field(&CStr::from_ptr(result(self.verifier)).to_string_lossy(), "text"));
-                if !text.is_empty() {
-                    tracing::info!("voz: texto libre '{text}'");
-                    self.last_free = Some((now, text));
-                }
-            }
             if grammar_hit {
                 self.candidate = Some(now);
             }
-            let Some(at) = self.candidate else { return false };
-            if at.elapsed() > PAIR_WINDOW {
+            if self.candidate.is_some_and(|t| t.elapsed() > PAIR_WINDOW) {
                 self.candidate = None;
-                return false;
             }
-            let Some((when, text)) = self.last_free.as_ref() else { return false };
-            // El texto libre tiene que ser del mismo enunciado: terminó a la vez que la
-            // gramática o después, no es uno anterior.
-            if *when + Duration::from_millis(500) < at {
-                return false;
+            let free_done = accept(self.verifier, pcm.as_ptr(), pcm.len() as c_int) == 1;
+            let mut text = None;
+            if free_done {
+                let json = CStr::from_ptr(result(self.verifier)).to_string_lossy().into_owned();
+                let mut options: Vec<String> = json_texts(&json).iter().map(|t| normalize(t)).filter(|t| !t.is_empty()).collect();
+                // La hipótesis que mejor encaja con la frase (la primera si ninguna encaja).
+                let n = self.phrase.split_whitespace().count();
+                options.sort_by_key(|t| std::cmp::Reverse(match_score(t, &self.phrase).0.min(n)));
+                if let Some(t) = options.into_iter().next() {
+                    tracing::info!("voz: texto libre '{t}'");
+                    self.last_free = Some((now, t.clone()));
+                    text = Some(t);
+                }
+            } else if grammar_hit {
+                // La gramática llegó después de que terminara el texto libre.
+                text = self.last_free.as_ref().filter(|(when, _)| *when + Duration::from_millis(500) >= now).map(|(_, t)| t.clone());
             }
-            let ok = matches_fuzzy(text, &self.phrase);
-            if !ok {
+            let Some(text) = text else { return false };
+            let ok = self.decide(&text, self.candidate.is_some());
+            if !ok && self.candidate.is_some() {
                 tracing::info!("voz: descartado, el texto libre '{text}' no es '{}'", self.phrase);
             }
-            self.candidate = None;
-            self.last_free = None;
-            if let Ok(r) = self.lib.get::<RecReset>(b"vosk_recognizer_reset\0") {
-                r(self.verifier);
+            if ok || free_done {
+                self.candidate = None;
+            }
+            if ok {
+                self.last_free = None;
+                if let Ok(r) = self.lib.get::<RecReset>(b"vosk_recognizer_reset\0") {
+                    r(self.verifier);
+                }
             }
             ok
         }
+    }
+
+    fn decide(&self, text: &str, candidate: bool) -> bool {
+        let n = self.phrase.split_whitespace().count();
+        let (matched, weak) = match_score(text, &self.phrase);
+        matched == n || (candidate && n >= 4 && matched + 1 == n && weak == 1)
     }
 }
 
@@ -239,7 +282,7 @@ impl Drop for Recognizer {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_phrase, matches_fuzzy};
+    use super::{contains_phrase, match_score};
 
     #[test]
     fn phrase_match_is_by_whole_words() {
@@ -251,12 +294,22 @@ mod tests {
     }
 
     #[test]
-    fn long_phrases_are_checked_word_by_word() {
+    fn alternatives_are_all_read() {
+        let json = r#"{"alternatives":[{"confidence":240.1,"text":"vaya miedo de juego"},{"confidence":230.0,"text":"vaya mierda de juego"}]}"#;
+        assert_eq!(super::json_texts(json), vec!["vaya miedo de juego", "vaya mierda de juego"]);
+        assert_eq!(super::json_texts(r#"{ "text" : "hola" }"#), vec!["hola"]);
+    }
+
+    #[test]
+    fn long_phrases_are_scored_word_by_word() {
         let p = "vaya mierda de juego";
-        assert!(matches_fuzzy("vaya mierda de juego", p));
-        assert!(matches_fuzzy("eh vaya mierda de juego tio", p));
-        assert!(!matches_fuzzy("vaya mierda de canal", p));
-        assert!(!matches_fuzzy("vaya mierda de fuego", p));
-        assert!(!matches_fuzzy("mierda de juego vaya", p));
+        assert_eq!(match_score("vaya mierda de juego", p), (4, 0));
+        assert_eq!(match_score("eh vaya mierda de juego tio", p), (4, 0));
+        assert_eq!(match_score("vaya miedo de juego", p), (4, 0), "mierda/miedo se parecen");
+        // Cambiar una palabra por otra que no se parece no vale.
+        assert_eq!(match_score("vaya mierda de canal", p), (3, 0));
+        // Una palabra mal oída pero parecida sí cuenta como casi.
+        assert_eq!(match_score("vaya mierda de dejo", p), (3, 1));
+        assert!(match_score("mierda de juego vaya", p).0 < 4, "el orden importa");
     }
 }

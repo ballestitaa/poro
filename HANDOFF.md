@@ -200,3 +200,7 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - Tarjeta «Clip guardado»: ahora arriba a la derecha, sin la exclusión de captura (`WDA_EXCLUDEFROMCAPTURE` quitada), así que sale en los clips y al compartir pantalla. Es ventana propiedad de la ventana oculta de la bandeja (con `WS_EX_TOOLWINDOW`) para no tener pestaña propia en Alt+Tab. **No verificado** en un Alt+Tab real; el causante de la «pestaña invisible» se supone que era la exclusión de captura.
 - Instalador: aviso destacado de actualización («ACTUALIZACIÓN 1.0.0 → 1.2.1») y título de ventana «Actualizar Poro a la X».
 - Repositorio público en GitHub con `release.ps1` y `CLAUDE.md` (procedimiento de publicación).
+
+## Versión 1.2.2
+
+- Voz con frases largas hablando deprisa (visto en el `poro.log` de la versión instalada: la gramática solo oía «juego» y el texto libre salía como «vaya miedo de juego»): (1) el reconocedor abierto da hasta 5 hipótesis y se usa la que mejor encaja; (2) cada palabra vale con parecido > 0,6 (antes 0,8; «miedo» vale por «mierda»); (3) si el texto libre trae todas las palabras, dispara aunque la gramática no la oyera; (4) si la gramática oyó la frase, basta con que falte una palabra que se parezca al menos 0,3; (5) la gramática también acepta la frase sin la primera o sin la última palabra (frases de 4 o más). Sigue rechazando «vaya mierda de canal» (0 de parecido con «juego»). Probado con tests unitarios y con el log real; no con voz humana nueva.
