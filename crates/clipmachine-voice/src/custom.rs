@@ -286,7 +286,17 @@ const TRAINING_FLAG_LIFE: std::time::Duration = std::time::Duration::from_secs(6
 /// clips por voz (si no, la frase que dices para entrenar guardaría un clip). Hay que renovarlo
 /// mientras se graba; caduca solo si el hub se cierra.
 pub fn mark_training(paths: &Paths) {
-    let _ = std::fs::write(paths.data_dir.join(TRAINING_FLAG), b"");
+    let _ = std::fs::write(paths.data_dir.join(TRAINING_FLAG), stamp());
+}
+
+/// Contenido distinto en cada llamada: reescribir un archivo vacío con otro vacío no cambia su
+/// fecha de modificación en NTFS, y estos avisos se miran por esa fecha.
+fn stamp() -> Vec<u8> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+        .to_string()
+        .into_bytes()
 }
 
 /// Quita el aviso de [`mark_training`].
@@ -377,7 +387,7 @@ const MONITOR_LIFE: std::time::Duration = std::time::Duration::from_secs(5);
 /// La ventana de ajustes lo renueva mientras muestra el medidor: el hilo de voz solo publica
 /// la probabilidad actual mientras el aviso es reciente (así no escribe a disco para nada).
 pub fn mark_monitor(paths: &Paths) {
-    let _ = std::fs::write(paths.data_dir.join(MONITOR_FLAG), b"");
+    let _ = std::fs::write(paths.data_dir.join(MONITOR_FLAG), stamp());
 }
 
 pub fn monitor_active(paths: &Paths) -> bool {
