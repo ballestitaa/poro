@@ -219,8 +219,8 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool, label: &str) {
         if (t > 0.0 && t < 1.0) || (hover > 0.0 && hover < 1.0) {
             ui.ctx().request_repaint();
         }
-        let off = Color32::from_rgb(62, 62, 68);
-        ui.painter().rect_filled(rect, 11.0, mix(mix(off, Color32::from_rgb(78, 78, 86), hover), ACCENT, t));
+        let off = Color32::from_rgb(52, 68, 90);
+        ui.painter().rect_filled(rect, 11.0, mix(mix(off, Color32::from_rgb(66, 86, 112), hover), ACCENT, t));
         let x = rect.min.x + 11.0 + t * (rect.width() - 22.0);
         ui.painter().circle_filled(egui::pos2(x, rect.center().y), 8.0 + 1.0 * hover, mix(Color32::WHITE, ON_ACCENT, t));
         ui.label(RichText::new(label).color(TEXT));
@@ -244,7 +244,7 @@ fn quality_cards(ui: &mut egui::Ui, bitrate_bps: &mut u32) {
             }
             let rect = rect.translate(egui::vec2(0.0, -2.0 * hover));
             let p = ui.painter();
-            p.rect_filled(rect, 10.0, mix(mix(FIELD, Color32::from_rgb(46, 46, 52), hover), SELECTED, sel));
+            p.rect_filled(rect, 10.0, mix(mix(FIELD, Color32::from_rgb(40, 56, 76), hover), SELECTED, sel));
             if sel > 0.0 {
                 p.rect_stroke(rect, 10.0, Stroke::new(1.5_f32, Color32::WHITE.gamma_multiply(sel)), egui::StrokeKind::Inside);
                 paint_icon(p, rect.right_top() + egui::vec2(-16.0, 16.0), "\u{E73E}", 14.0 * sel, ACCENT);
@@ -266,7 +266,7 @@ fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(egui::vec2(190.0, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.set_min_size(egui::vec2(190.0, 24.0));
-            ui.label(RichText::new(label).color(Color32::from_rgb(210, 214, 224)));
+            ui.label(RichText::new(label).color(Color32::from_rgb(204, 218, 234)));
         });
         add(ui);
     });
@@ -363,12 +363,12 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
                 let p = ui.painter();
-                p.rect_filled(rect, 8.0, mix(mix(PANEL, Color32::from_rgb(28, 28, 31), hover), SELECTED, sel));
+                p.rect_filled(rect, 8.0, mix(mix(PANEL, Color32::from_rgb(27, 37, 51), hover), SELECTED, sel));
                 if sel > 0.0 {
                     p.rect_filled(egui::Rect::from_center_size(rect.left_center() + egui::vec2(3.0, 0.0), egui::vec2(3.0, 20.0 * sel)), 2.0, ACCENT);
                 }
                 paint_icon(p, rect.left_center() + egui::vec2(22.0 + 2.0 * sel, 0.0), s.glyph(), 16.0, mix(MUTED, ACCENT, sel.max(hover * 0.6)));
-                p.text(rect.left_center() + egui::vec2(44.0 + 2.0 * sel, 0.0), egui::Align2::LEFT_CENTER, s.title(), egui::FontId::proportional(15.0), mix(Color32::from_rgb(200, 200, 208), Color32::WHITE, sel));
+                p.text(rect.left_center() + egui::vec2(44.0 + 2.0 * sel, 0.0), egui::Align2::LEFT_CENTER, s.title(), egui::FontId::proportional(15.0), mix(Color32::from_rgb(196, 210, 226), Color32::WHITE, sel));
                 if resp.clicked() {
                     self.section = s;
                 }
@@ -394,7 +394,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space((1.0 - fade) * 12.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(icon(self.section.glyph(), 40.0, Color32::from_rgb(200, 200, 208)));
+                    ui.label(icon(self.section.glyph(), 40.0, Color32::from_rgb(196, 210, 226)));
                     ui.label(RichText::new(self.section.title()).size(24.0).strong().color(Color32::WHITE));
                     ui.label(RichText::new(self.section.blurb()).size(13.5).color(MUTED));
                 });

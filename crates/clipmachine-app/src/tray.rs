@@ -439,7 +439,7 @@ impl App {
         self.enforce_retention(self.last_clip.as_ref().map(|(p, _)| p.clone()));
         if self.config.popup {
             let (clip, game) = self.last_clip.clone().map_or((None, String::new()), |(p, g)| (Some(p), g));
-            let subtitle = format!("Últimos {} s · {game} · clic para abrir", self.config.clip_seconds);
+            let subtitle = format!("Últimos {} s · {game}", self.config.clip_seconds);
             popup::show(self.hwnd, "Clip guardado", &subtitle, clip);
         } else {
             self.notify(text, false);
@@ -706,12 +706,26 @@ fn main() {
 mod popup_tests {
     use super::*;
 
-    /// Muestra la tarjeta, la captura a un BMP (CLIPMACHINE_POPUP_BMP) y suena el aviso.
+    /// Compone la tarjeta y la guarda como BMP (CLIPMACHINE_POPUP_BMP); después la muestra
+    /// en pantalla un momento y suena el aviso.
     #[test]
     #[ignore]
     fn popup_renders() {
         unsafe {
-            popup::show(HWND::default(), "Clip guardado", "Últimos 30 s · Rust · clic para editar", None);
+            let card = popup::render("Clip guardado", "Últimos 30 s · Rust", "Haz clic para abrirlo", 1.5).expect("tarjeta");
+            let mut file = b"BM".to_vec();
+            file.extend_from_slice(&(54 + card.bgra.len() as u32).to_le_bytes());
+            file.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0]);
+            file.extend_from_slice(&40u32.to_le_bytes());
+            file.extend_from_slice(&card.w.to_le_bytes());
+            file.extend_from_slice(&(-card.h).to_le_bytes());
+            file.extend_from_slice(&[1, 0, 32, 0, 0, 0, 0, 0]);
+            file.extend_from_slice(&(card.bgra.len() as u32).to_le_bytes());
+            file.extend_from_slice(&[0; 16]);
+            file.extend_from_slice(&card.bgra);
+            std::fs::write(std::env::var("CLIPMACHINE_POPUP_BMP").unwrap(), file).unwrap();
+
+            popup::show(HWND::default(), "Clip guardado", "Últimos 30 s · Rust", None);
             popup::chime();
             let end = std::time::Instant::now() + std::time::Duration::from_millis(900);
             let mut msg = MSG::default();
@@ -722,33 +736,6 @@ mod popup_tests {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             let hwnd = FindWindowW(w!("PoroToast"), PCWSTR::null()).expect("ventana de la tarjeta");
-            let mut rc = windows::Win32::Foundation::RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let (w, h) = (rc.right, rc.bottom);
-            use windows::Win32::Graphics::Gdi::*;
-            let screen = GetDC(None);
-            let mem = CreateCompatibleDC(Some(screen));
-            let bmp = CreateCompatibleBitmap(screen, w, h);
-            SelectObject(mem, bmp.into());
-            let _ = windows::Win32::Storage::Xps::PrintWindow(hwnd, mem, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2));
-            let mut info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 24, ..Default::default() },
-                ..Default::default()
-            };
-            let stride = ((w * 3 + 3) / 4 * 4) as usize;
-            let mut pixels = vec![0u8; stride * h as usize];
-            GetDIBits(mem, bmp, 0, h as u32, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
-            let mut file = b"BM".to_vec();
-            file.extend_from_slice(&(54 + pixels.len() as u32).to_le_bytes());
-            file.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0]);
-            file.extend_from_slice(&40u32.to_le_bytes());
-            file.extend_from_slice(&w.to_le_bytes());
-            file.extend_from_slice(&h.to_le_bytes());
-            file.extend_from_slice(&[1, 0, 24, 0, 0, 0, 0, 0]);
-            file.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
-            file.extend_from_slice(&[0; 16]);
-            file.extend_from_slice(&pixels);
-            std::fs::write(std::env::var("CLIPMACHINE_POPUP_BMP").unwrap(), file).unwrap();
             let _ = DestroyWindow(hwnd);
         }
     }

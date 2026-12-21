@@ -12,6 +12,7 @@ clipmachine-audio.workspace = true
 clipmachine-voice.workspace = true
 clipmachine-muxer.workspace = true
 rtrb.workspace = true
+png = { version = "0.18", default-features = false }
 serde.workspace = true
 toml.workspace = true
 thiserror.workspace = true

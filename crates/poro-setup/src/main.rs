@@ -22,8 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMA
 
 const PAYLOAD: &[u8] = include_bytes!("../payload.bin");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const ACCENT: Color32 = Color32::from_rgb(244, 246, 250);
-const ON_ACCENT: Color32 = Color32::from_rgb(14, 16, 22);
+const ACCENT: Color32 = Color32::from_rgb(170, 209, 240);
+const ON_ACCENT: Color32 = Color32::from_rgb(14, 28, 45);
 const LOGO: &[u8] = include_bytes!("../../../assets/poro.png");
 const PROCESSES: [&str; 4] = ["poro.exe", "poro-settings.exe", "poro-hub.exe", "poro-player.exe"];
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Poro";
@@ -311,10 +311,10 @@ impl Setup {
 
 fn style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(20, 22, 29);
-    v.widgets.inactive.bg_fill = Color32::from_rgb(43, 47, 60);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 60);
-    v.selection.bg_fill = Color32::from_rgb(86, 92, 108);
+    v.panel_fill = Color32::from_rgb(18, 25, 35);
+    v.widgets.inactive.bg_fill = Color32::from_rgb(34, 47, 64);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 47, 64);
+    v.selection.bg_fill = Color32::from_rgb(62, 96, 130);
     v.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
     ctx.set_visuals(v);
     ctx.style_mut(|s| s.spacing.item_spacing = egui::vec2(10.0, 10.0));
@@ -325,7 +325,7 @@ impl eframe::App for Setup {
         if self.stage == Stage::Working && self.result.lock().unwrap().is_some() {
             self.stage = Stage::Done;
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(28)).fill(Color32::from_rgb(20, 22, 29))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin::same(28)).fill(Color32::from_rgb(18, 25, 35))).show(ctx, |ui| {
             // Entrada suave: el logo aparece con un pequeño rebote y el texto se desvanece.
             let t = (self.shown.elapsed().as_secs_f32() / 0.45).min(1.0);
             let ease = 1.0 - (1.0 - t).powi(3);
@@ -340,7 +340,7 @@ impl eframe::App for Setup {
                 ui.painter().image(self.logo.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
                 ui.label(RichText::new("Poro").size(32.0).strong().color(Color32::WHITE));
             });
-            ui.label(RichText::new("Graba tus mejores momentos: un atajo y el clip se guarda.").color(Color32::from_rgb(150, 156, 172)));
+            ui.label(RichText::new("Graba tus mejores momentos: un atajo y el clip se guarda.").color(Color32::from_rgb(136, 155, 177)));
             ui.add_space(14.0);
             match self.stage {
                 Stage::Ask => {
@@ -374,7 +374,7 @@ impl eframe::App for Setup {
                     ui.checkbox(&mut self.desktop_icon, "Crear acceso directo en el escritorio");
                     ui.checkbox(&mut self.autostart, "Iniciar Poro con Windows");
                     ui.add_space(8.0);
-                    ui.label(RichText::new(if self.existing.is_some() { "Poro se cerrará un momento para actualizarse." } else { "Las pistas de audio y la carpeta de clips se configuran después, desde Ajustes." }).size(12.5).color(Color32::from_rgb(150, 156, 172)));
+                    ui.label(RichText::new(if self.existing.is_some() { "Poro se cerrará un momento para actualizarse." } else { "Las pistas de audio y la carpeta de clips se configuran después, desde Ajustes." }).size(12.5).color(Color32::from_rgb(136, 155, 177)));
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                         if ui.add_sized(egui::vec2(140.0, 36.0), egui::Button::new(RichText::new(match &self.existing { None => "Instalar", Some(e) if version_key(&e.version) < version_key(VERSION) => "Actualizar", Some(_) => "Reinstalar" }).strong().color(ON_ACCENT)).fill(ACCENT).corner_radius(8.0)).clicked() {
                             self.start(ctx);

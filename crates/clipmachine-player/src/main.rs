@@ -23,7 +23,7 @@ use audio::{db_to_gain, Output, Shared, Track, PEAK_BINS};
 use library::{Clip, Library};
 use theme::{
     action_button, anim, ic, icon, logo_texture, mix, paint_icon, paint_logo, window_icon, Kind,
-    ACCENT, ACCENT_HOVER, BG, CARD, CARD_HOVER, DANGER, FIELD, GOOD, MUTED, ON_ACCENT, PANEL,
+    ACCENT, ACCENT_HOVER, BG, BORDER, CARD, CARD_HOVER, DANGER, FIELD, GOOD, MUTED, ON_ACCENT, PANEL,
     RAIL, SELECTED, STAR, TEXT,
 };
 use video::{Cmd, Video};
@@ -800,11 +800,12 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32, index: usiz
     let rect = rect.translate(egui::vec2(0.0, (1.0 - appear) * 14.0 - 3.0 * t));
     let mut painter = ui.painter().clone();
     painter.set_opacity(appear);
-    painter.rect_filled(rect, 10.0, mix(CARD, CARD_HOVER, t));
+    painter.rect_filled(rect, 12.0, mix(CARD, CARD_HOVER, t));
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
     if t > 0.0 {
         painter.rect_stroke(
             rect,
-            10.0,
+            12.0,
             Stroke::new(1.5_f32, ACCENT.gamma_multiply(t)),
             egui::StrokeKind::Inside,
         );
@@ -938,13 +939,13 @@ fn rail_button(ui: &mut egui::Ui, glyph: &str, selected: bool, tip: &str) -> boo
     }
     let p = ui.painter();
     let c = rect.center();
-    p.circle_filled(c, 23.0 * (0.8 + 0.2 * hover.max(sel)), mix(RAIL, Color32::from_rgb(28, 28, 31), hover));
+    p.circle_filled(c, 23.0 * (0.8 + 0.2 * hover.max(sel)), mix(RAIL, Color32::from_rgb(27, 37, 51), hover));
     if sel > 0.0 {
         p.circle_filled(c, 23.0 * sel, SELECTED);
         p.circle_stroke(
             c,
             23.0 * sel,
-            Stroke::new(1.0_f32, Color32::from_rgb(90, 90, 98).gamma_multiply(sel)),
+            Stroke::new(1.0_f32, Color32::from_rgb(90, 130, 170).gamma_multiply(sel)),
         );
     }
     paint_icon(
@@ -977,7 +978,7 @@ fn nav_row(
         rect,
         8.0,
         mix(
-            mix(PANEL, Color32::from_rgb(28, 28, 31), hover),
+            mix(PANEL, Color32::from_rgb(27, 37, 51), hover),
             SELECTED,
             sel,
         ),
@@ -994,7 +995,7 @@ fn nav_row(
             ACCENT,
         );
     }
-    let color = mix(Color32::from_rgb(200, 200, 208), Color32::WHITE, sel);
+    let color = mix(Color32::from_rgb(196, 210, 226), Color32::WHITE, sel);
     paint_icon(
         p,
         rect.left_center() + egui::vec2(20.0 + 2.0 * sel, 0.0),
@@ -1039,7 +1040,7 @@ fn key_chip(ui: &mut egui::Ui, key: &str, label: &str) {
     ui.label(
         RichText::new(label)
             .size(14.0)
-            .color(Color32::from_rgb(214, 214, 222)),
+            .color(Color32::from_rgb(207, 220, 234)),
     );
 }
 
@@ -1101,7 +1102,7 @@ impl App {
                     ui.label(
                         RichText::new(text)
                             .size(14.0)
-                            .color(Color32::from_rgb(214, 214, 222)),
+                            .color(Color32::from_rgb(207, 220, 234)),
                     );
                     if !self.status.tray_running
                         && ui
@@ -1130,7 +1131,7 @@ impl App {
                             ui.label(
                                 RichText::new(format!("«{p}»"))
                                     .size(14.0)
-                                    .color(Color32::from_rgb(214, 214, 222)),
+                                    .color(Color32::from_rgb(207, 220, 234)),
                             );
                         }
                         None => {
@@ -1499,7 +1500,7 @@ impl App {
                             egui::TextEdit::singleline(&mut self.search)
                                 .hint_text("Buscar clips o juegos")
                                 .desired_width(230.0)
-                                .margin(egui::vec2(10.0, 7.0)),
+                                .margin(egui::vec2(10.0, 10.0)),
                         );
                         if action_button(ui, ic::OPEN, "Abrir archivo", 140.0, Kind::Normal)
                             .clicked()
@@ -2106,13 +2107,13 @@ fn onboarding(ui: &mut egui::Ui, status: &Status) {
                                 egui::Sense::hover(),
                             );
                             ui.painter()
-                                .rect_filled(art, 10.0, Color32::from_rgb(16, 16, 18));
+                                .rect_filled(art, 10.0, Color32::from_rgb(14, 20, 29));
                             paint_icon(
                                 ui.painter(),
                                 art.center(),
                                 glyph,
                                 72.0,
-                                Color32::from_rgb(88, 88, 96),
+                                Color32::from_rgb(96, 128, 160),
                             );
                             ui.add_space(10.0);
                             ui.label(

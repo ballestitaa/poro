@@ -316,3 +316,9 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - Los falsos positivos («Fue un falso positivo» y las dudas «No la dije») son ahora de cada frase (`voice_phrases\<frase>\extra_neg_embeddings.bin`), igual que los positivos. Antes eran comunes. El archivo común antiguo se mueve a la frase activa la primera vez que se entrena o se marca algo (`custom::migrate_negatives`). Las marcas van a la frase activa en el momento de marcar.
 - Comprobado con un test de la separación y de la migración. Sin verificar: la migración y el botón con los datos reales desde el hub.
 
+
+## 2.5.0: interfaz azul hielo y tarjeta del poro
+
+- La tarjeta «Clip guardado» usa `assets/popup.png` (imagen del usuario, recortada y con esquinas transparentes) en una ventana con transparencia por píxel (`UpdateLayeredWindow`); el texto se dibuja encima con GDI. El test ignorado `popup_renders` la compone a un BMP (`CLIPMACHINE_POPUP_BMP`).
+- Hub, ajustes e instalador comparten paleta azul noche con acento azul hielo, bordes finos en las tarjetas y esquinas más redondeadas.
+- Comprobado con capturas del hub y de los ajustes (copias de prueba con clips falsos). **No verificado**: la tarjeta sobre un juego real, otras escalas de pantalla y las pantallas del editor, del entrenamiento de voz y del instalador con la paleta nueva.

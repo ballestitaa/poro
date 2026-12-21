@@ -8,7 +8,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 - **Pistas de audio separadas** dentro del mismo MP4: todo el sistema, un micrófono concreto, una aplicación (`Discord.exe`, `Spotify.exe`...) o el juego en primer plano, que se detecta solo. Cada una con su dispositivo y su ganancia automática.
 - **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime). Desde el hub, «Entrenar voz» te deja crear tus propias frases: grabas 8 tomas, las escuchas, regrabas las que no te gusten y se entrena en local en un segundo. Puedes guardar varias frases y activar una cada vez; un botón vuelve a «poro clipea eso».
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
-- **Aviso estilo Medal** al guardar (tarjeta arriba a la derecha y un sonido), que también sale en tus grabaciones.
+- **Aviso de clip guardado** (tarjeta con el poro arriba a la derecha y un sonido), que también sale en tus grabaciones.
 - **Hub de clips** (`poro-hub.exe`): biblioteca con miniaturas ordenadas por juego, búsqueda, **favoritos** con su propia pestaña, y el reproductor/editor en la misma ventana (una línea por pista de audio con su volumen, silencio y solo; exporta una copia con los ajustes sin recodificar el vídeo; renombrar y eliminar a la papelera). La barra superior muestra si Poro está grabando y los atajos activos.
 - Entrada **«Editar clip»** en el clic derecho de los `.mp4` (en Windows 11, bajo «Mostrar más opciones»).
 - **Ajustes** con interfaz gráfica; todo se guarda en un único `config.toml`.

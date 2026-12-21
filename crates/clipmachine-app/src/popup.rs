@@ -1,13 +1,13 @@
-//! Aviso de "clip guardado" al estilo de Medal: una tarjeta oscura arriba a la izquierda con
-//! fundido, que no roba el foco, no sale en las grabaciones y al hacer clic abre el editor.
-//! Es GDI puro sobre una ventana propia: no añade dependencias ni memoria en reposo.
+//! Aviso de "clip guardado": una tarjeta con el poro arriba a la derecha, con fundido, que no
+//! roba el foco y al hacer clic abre el editor. El fondo es `assets/popup.png` en una ventana
+//! con transparencia por píxel; el texto se dibuja encima con GDI.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -21,11 +21,9 @@ const TIMER: usize = 1;
 const FADE_IN_MS: u128 = 160;
 const HOLD_MS: u128 = 4200;
 const FADE_OUT_MS: u128 = 450;
-const MAX_ALPHA: u8 = 245;
+const MAX_ALPHA: u8 = 255;
 
 struct Card {
-    title: String,
-    subtitle: String,
     clip: Option<PathBuf>,
     parent: isize,
     start: Instant,
@@ -47,27 +45,144 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+const ART: &[u8] = include_bytes!("../../../assets/popup.png");
+/// Ancho de la tarjeta a 96 ppp; el alto sale de la proporción de la imagen.
+const WIDTH: f32 = 390.0;
+
+/// Imagen ya compuesta de la tarjeta: BGRA con alfa premultiplicado, de arriba abajo.
+pub struct Bitmap {
+    pub w: i32,
+    pub h: i32,
+    pub bgra: Vec<u8>,
+}
+
+/// Reduce la imagen del fondo a `w` píxeles de ancho promediando áreas.
+fn background(w: i32) -> Option<Bitmap> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(ART)).read_info().ok()?;
+    let mut src = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut src).ok()?;
+    let (sw, sh) = (info.width as usize, info.height as usize);
+    let (dw, dh) = (w as usize, (w as usize * sh + sw / 2) / sw);
+    let mut bgra = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1));
+        for x in 0..dw {
+            let (x0, x1) = (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1));
+            let mut sum = [0u32; 4];
+            for sy in y0..y1 {
+                for px in src[(sy * sw + x0) * 4..(sy * sw + x1) * 4].as_chunks::<4>().0 {
+                    let a = u32::from(px[3]);
+                    for c in 0..3 {
+                        sum[c] += u32::from(px[c]) * a / 255;
+                    }
+                    sum[3] += a;
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let out = &mut bgra[(y * dw + x) * 4..][..4];
+            out.copy_from_slice(&[(sum[2] / n) as u8, (sum[1] / n) as u8, (sum[0] / n) as u8, (sum[3] / n) as u8]);
+        }
+    }
+    Some(Bitmap { w, h: dh as i32, bgra })
+}
+
+/// Compone la tarjeta: fondo y textos a la derecha del poro.
+pub unsafe fn render(title: &str, subtitle: &str, hint: &str, scale: f32) -> Option<Bitmap> {
+    let mut card = background((WIDTH * scale) as i32)?;
+    let (w, h) = (card.w, card.h);
+    let info = bitmap_info(w, h);
+    let mut bits = std::ptr::null_mut();
+    let hdc = CreateCompatibleDC(None);
+    let Ok(dib) = CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return None;
+    };
+    let old_bmp = SelectObject(hdc, dib.into());
+    let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), card.bgra.len());
+    pixels.copy_from_slice(&card.bgra);
+
+    let px = |v: f32| (v * scale) as i32;
+    let (left, right) = ((w as f32 * 0.385) as i32, w - px(16.0));
+    SetBkMode(hdc, TRANSPARENT);
+    let line = |text: &str, size: f32, weight: i32, color: COLORREF, top: f32| {
+        let f = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe UI"));
+        let old = SelectObject(hdc, f.into());
+        SetTextColor(hdc, color);
+        let mut r = RECT { left, top: px(top), right, bottom: px(top + size * 1.5) };
+        DrawTextW(hdc, &mut wide(text), &mut r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        let _ = DeleteObject(SelectObject(hdc, old));
+    };
+    // El texto va centrado en vertical: con la pista de clic ocupa tres líneas.
+    let block = if hint.is_empty() { 52.0 } else { 74.0 };
+    let top = (h as f32 / scale - block) / 2.0;
+    line(title, 22.0, 700, rgb(30, 55, 82), top);
+    line(subtitle, 14.0, 400, rgb(70, 99, 128), top + 32.0);
+    if !hint.is_empty() {
+        line(hint, 12.0, 600, rgb(96, 134, 170), top + 56.0);
+    }
+    let _ = GdiFlush();
+
+    // GDI escribe el texto con alfa 0: se recupera el alfa del fondo.
+    for (out, bg) in pixels.as_chunks::<4>().0.iter().zip(card.bgra.as_chunks_mut::<4>().0) {
+        bg[..3].copy_from_slice(&out[..3]);
+    }
+    SelectObject(hdc, old_bmp);
+    let _ = DeleteObject(dib.into());
+    let _ = DeleteDC(hdc);
+    Some(card)
+}
+
+fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// Entrega a la ventana la imagen compuesta (contenido y transparencia).
+unsafe fn upload(hwnd: HWND, card: &Bitmap, at: (i32, i32)) -> bool {
+    let info = bitmap_info(card.w, card.h);
+    let mut bits = std::ptr::null_mut();
+    let hdc = CreateCompatibleDC(None);
+    let Ok(dib) = CreateDIBSection(Some(hdc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let _ = DeleteDC(hdc);
+        return false;
+    };
+    let old = SelectObject(hdc, dib.into());
+    std::ptr::copy_nonoverlapping(card.bgra.as_ptr(), bits.cast::<u8>(), card.bgra.len());
+    let ok = UpdateLayeredWindow(
+        hwnd,
+        None,
+        Some(&POINT { x: at.0, y: at.1 }),
+        Some(&SIZE { cx: card.w, cy: card.h }),
+        Some(hdc),
+        Some(&POINT::default()),
+        COLORREF(0),
+        Some(&blend(0)),
+        ULW_ALPHA,
+    )
+    .is_ok();
+    SelectObject(hdc, old);
+    let _ = DeleteObject(dib.into());
+    let _ = DeleteDC(hdc);
+    ok
+}
+
+fn blend(alpha: u8) -> BLENDFUNCTION {
+    BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 }
+}
+
 /// Muestra la tarjeta (sustituye a la anterior si aún está visible).
 pub fn show(parent: HWND, title: &str, subtitle: &str, clip: Option<PathBuf>) {
     unsafe {
         let scale = GetDpiForSystem() as f32 / 96.0;
-        let (w_px, h_px) = ((380.0 * scale) as i32, (68.0 * scale) as i32);
+        let hint = if clip.is_some() { "Haz clic para abrirlo" } else { "" };
+        let Some(card) = render(title, subtitle, hint, scale) else { return };
         // Arriba a la derecha, a la altura de la barra de título.
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let home = (screen_w - w_px - (24.0 * scale) as i32, (72.0 * scale) as i32);
+        let home = (screen_w - card.w - (24.0 * scale) as i32, (72.0 * scale) as i32);
         if let Ok(mut c) = CARD.lock() {
-            if let Some(old) = c.take() {
-                let _ = old; // la ventana anterior se cierra abajo
-            }
-            *c = Some(Card {
-                title: title.into(),
-                subtitle: subtitle.into(),
-                clip,
-                parent: parent.0 as isize,
-                start: Instant::now(),
-                home,
-                scale,
-            });
+            *c = Some(Card { clip, parent: parent.0 as isize, start: Instant::now(), home, scale });
         }
         let hinst: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
         static CLASS: OnceLock<()> = OnceLock::new();
@@ -92,8 +207,8 @@ pub fn show(parent: HWND, title: &str, subtitle: &str, clip: Option<PathBuf>) {
             WS_POPUP,
             home.0,
             home.1,
-            w_px,
-            h_px,
+            card.w,
+            card.h,
             // Propietaria: la tarjeta cuelga de la ventana oculta de la bandeja, así que no sale
             // como una pestaña propia en Alt+Tab ni en la barra de tareas.
             Some(parent),
@@ -103,111 +218,18 @@ pub fn show(parent: HWND, title: &str, subtitle: &str, clip: Option<PathBuf>) {
         ) else {
             return;
         };
-        let radius = (16.0 * scale) as i32;
-        let region = CreateRoundRectRgn(0, 0, w_px + 1, h_px + 1, radius, radius);
-        SetWindowRgn(hwnd, Some(region), true);
         // Se deja visible para la captura: sale en los clips y al compartir pantalla.
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        if !upload(hwnd, &card, home) {
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         SetTimer(Some(hwnd), TIMER, 16, None);
     }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    paint_to(hwnd, hdc);
-    let _ = EndPaint(hwnd, &ps);
-}
-
-unsafe fn paint_to(hwnd: HWND, hdc: HDC) {
-    let (title, subtitle, s) = match CARD.lock() {
-        Ok(c) => match c.as_ref() {
-            Some(c) => (c.title.clone(), c.subtitle.clone(), c.scale),
-            None => return,
-        },
-        Err(_) => return,
-    };
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let px = |v: f32| (v * s) as i32;
-
-    // Fondo y panel del logo.
-    let bg = CreateSolidBrush(rgb(26, 28, 34));
-    FillRect(hdc, &rc, bg);
-    let _ = DeleteObject(bg.into());
-    let panel = CreateSolidBrush(rgb(15, 16, 20));
-    FillRect(hdc, &RECT { left: 0, top: 0, right: px(72.0), bottom: rc.bottom }, panel);
-    let _ = DeleteObject(panel.into());
-
-    // Logo: botón de grabar (anillo tomate con punto central).
-    let accent = CreateSolidBrush(rgb(255, 99, 71));
-    let dark = CreateSolidBrush(rgb(15, 16, 20));
-    let none = GetStockObject(NULL_PEN);
-    let old_pen = SelectObject(hdc, none);
-    let (cx, cy) = (px(36.0), rc.bottom / 2);
-    let old = SelectObject(hdc, accent.into());
-    let _ = Ellipse(hdc, cx - px(17.0), cy - px(17.0), cx + px(17.0), cy + px(17.0));
-    SelectObject(hdc, dark.into());
-    let _ = Ellipse(hdc, cx - px(11.0), cy - px(11.0), cx + px(11.0), cy + px(11.0));
-    SelectObject(hdc, accent.into());
-    let _ = Ellipse(hdc, cx - px(6.0), cy - px(6.0), cx + px(6.0), cy + px(6.0));
-
-    // Círculo con tijeras.
-    let chip = CreateSolidBrush(rgb(58, 46, 40));
-    SelectObject(hdc, chip.into());
-    let (tx, ty) = (px(72.0 + 34.0), rc.bottom / 2);
-    let _ = Ellipse(hdc, tx - px(19.0), ty - px(19.0), tx + px(19.0), ty + px(19.0));
-    SelectObject(hdc, old);
-    SelectObject(hdc, old_pen);
-    for b in [accent, dark, chip] {
-        let _ = DeleteObject(b.into());
-    }
-
-    let face = w!("Segoe UI");
-    let symbol_face = w!("Segoe UI Symbol");
-    let font = |height: f32, weight: i32, face: PCWSTR| {
-        CreateFontW(-px(height), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
-    };
-    SetBkMode(hdc, TRANSPARENT);
-
-    let f = font(20.0, 400, symbol_face);
-    let old_font = SelectObject(hdc, f.into());
-    SetTextColor(hdc, rgb(255, 160, 80));
-    let mut r = RECT { left: tx - px(19.0), top: ty - px(19.0), right: tx + px(19.0), bottom: ty + px(19.0) };
-    let mut glyph = wide("\u{2702}");
-    DrawTextW(hdc, &mut glyph, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    let _ = DeleteObject(SelectObject(hdc, old_font));
-
-    let left = px(72.0 + 34.0 + 19.0 + 14.0);
-    let f = font(18.0, 600, face);
-    let old_font = SelectObject(hdc, f.into());
-    SetTextColor(hdc, rgb(245, 246, 250));
-    let mut r = RECT { left, top: px(11.0), right: rc.right - px(12.0), bottom: px(36.0) };
-    let mut t = wide(&title);
-    DrawTextW(hdc, &mut t, &mut r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let _ = DeleteObject(SelectObject(hdc, old_font));
-
-    let f = font(13.0, 400, face);
-    let old_font = SelectObject(hdc, f.into());
-    SetTextColor(hdc, rgb(150, 157, 172));
-    let mut r = RECT { left, top: px(37.0), right: rc.right - px(12.0), bottom: px(60.0) };
-    let mut t = wide(&subtitle);
-    DrawTextW(hdc, &mut t, &mut r, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let _ = DeleteObject(SelectObject(hdc, old_font));
-}
-
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_PAINT => {
-            paint(hwnd);
-            LRESULT(0)
-        }
-        WM_PRINTCLIENT | WM_PRINT => {
-            paint_to(hwnd, HDC(wparam.0 as *mut _));
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
             let parent = CARD.lock().ok().and_then(|c| c.as_ref().map(|c| c.parent)).unwrap_or(0);
@@ -236,7 +258,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             } else {
                 1.0 - (elapsed - FADE_IN_MS - HOLD_MS) as f32 / FADE_OUT_MS as f32
             };
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (f32::from(MAX_ALPHA) * k) as u8, LWA_ALPHA);
+            let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend((f32::from(MAX_ALPHA) * k) as u8)), ULW_ALPHA);
             if elapsed < FADE_IN_MS {
                 let dx = ((1.0 - k) * 28.0 * scale) as i32;
                 let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), home.0 + dx, home.1, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
