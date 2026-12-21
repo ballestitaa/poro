@@ -231,3 +231,7 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Acento blanco**: `ACCENT` pasa de verde lima a blanco (con texto oscuro encima) en el hub, los ajustes y el instalador. Ya no queda verde lima en la interfaz.
 - **Animaciones ligeras** (egui, sin hilos ni dependencias nuevas; ayudantes `anim` y `mix` en `theme.rs`): transición de color y pulsación en los botones; tarjetas que aparecen con fundido y subida escalonada, se elevan, acercan la miniatura y dibujan el borde al pasar el ratón; estrella con crecimiento; botones de la barra de iconos y filas del panel con barra blanca de selección que crece; fundido al cambiar de página, de juego o de sección de ajustes; interruptores con deslizamiento; tarjetas de calidad con elevación y marca; el punto de «Grabando» late; el logo crece al pasar el ratón; el instalador entra con un pequeño rebote. Mientras algo se anima se pide repintado; en reposo el hub sigue repintando cada 500 ms.
 - Sin verificar: el icono de la bandeja en un Windows real con distintas escalas de pantalla (se comprobó el icono de los `.exe` y las ventanas con capturas), y las animaciones con una biblioteca de cientos de clips.
+
+## Versión 2.0.0
+
+- Mismo contenido que la 1.5.0 (logo del poro, acento blanco, animaciones, voz con openWakeWord); el usuario decidió numerarla como 2.0.0 para marcar el rediseño completo. La 1.5.0 queda publicada en GitHub como paso intermedio.
