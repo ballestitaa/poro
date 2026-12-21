@@ -41,6 +41,8 @@ const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
 
 /// Hay una release más nueva en GitHub (la versión queda en `NEW_VERSION`).
 const WM_UPDATE_FOUND: u32 = WM_APP + 6;
+/// El borrado automático mandó clips antiguos a la papelera (la cantidad va en `wparam`).
+const WM_RETENTION: u32 = WM_APP + 7;
 static NEW_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -62,6 +64,8 @@ struct App {
     game: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// Último clip guardado y su juego, para el aviso.
     last_clip: Option<(PathBuf, String)>,
+    /// Ventana de embeddings del último disparo por voz, para guardarla junto a su clip.
+    trigger_window: std::sync::Arc<std::sync::Mutex<Option<Vec<f32>>>>,
 }
 
 /// Hilo que cada 15 s devuelve a Windows las páginas que el proceso no está usando (buffer de
@@ -271,7 +275,11 @@ impl App {
 
     fn start_recording(&mut self) {
         let hwnd = self.hwnd.0 as isize;
-        let on_voice: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+        let slot = self.trigger_window.clone();
+        let on_voice: clipmachine_voice::OnTrigger = Arc::new(move |window: &[f32]| unsafe {
+            if let Ok(mut w) = slot.lock() {
+                *w = Some(window.to_vec());
+            }
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_VOICE, WPARAM(0), LPARAM(0));
         });
         match Recorder::start_with_voice(self.config.clone(), Some(on_voice)) {
@@ -304,6 +312,13 @@ impl App {
         tracing::info!("guardando clip ({source}) en '{game}': {name}");
         self.last_clip = Some((dir.join(&name), game.clone()));
         let handle = recorder.dump_clip(f64::from(self.config.clip_seconds), dir.join(&name));
+        // Un clip por voz guarda lo que oyó el detector, por si el usuario lo marca como falso positivo.
+        let window = self.trigger_window.lock().ok().and_then(|mut w| w.take()).filter(|_| source == "voz");
+        if let Some(window) = window {
+            if let Err(e) = clipmachine_voice::custom::write_trigger_window(&dir.join(&name), &window) {
+                tracing::warn!("no se pudo guardar la ventana del disparo: {e}");
+            }
+        }
         let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let msg = match handle.wait() {
@@ -332,10 +347,25 @@ impl App {
     fn reload(&mut self) {
         match Config::load(&self.config_path) {
             Ok(config) => {
+                // Solo cambió el umbral de la voz (el slider de los ajustes): se aplica en vivo,
+                // sin reiniciar el grabador ni perder el búfer.
+                if let Some(recorder) = &self.recorder {
+                    let mut same = self.config.clone();
+                    same.voice.threshold = config.voice.threshold;
+                    if same == config {
+                        recorder.set_voice_threshold(config.voice.threshold);
+                        self.config = config;
+                        return;
+                    }
+                }
                 let was_running = self.recorder.is_some();
+                let retention_changed = self.config.retention != config.retention;
                 self.recorder = None;
                 self.config = config;
                 self.register_hotkey();
+                if retention_changed {
+                    self.enforce_retention(None);
+                }
                 if was_running {
                     self.start_recording();
                 } else {
@@ -385,8 +415,28 @@ impl App {
     }
 
     /// Aviso de clip guardado: tarjeta y sonido según la config; si no, el globo de siempre.
+    /// Aplica los límites de espacio y de días a la carpeta de clips (en un hilo). `protect` es el
+    /// clip que se acaba de guardar, que nunca se borra.
+    fn enforce_retention(&self, protect: Option<PathBuf>) {
+        if !self.config.retention.is_active() {
+            return;
+        }
+        let (config, root, hwnd) = (self.config.retention.clone(), self.config.output_dir.clone(), self.hwnd.0 as isize);
+        let state_dir = clipmachine_voice::Paths::beside_exe().data_dir;
+        let _ = std::thread::Builder::new().name("retention".into()).spawn(move || {
+            let removed = clipmachine_core::retention::enforce(&root, &state_dir, &config, protect.as_deref());
+            if removed > 0 {
+                tracing::info!("auto-borrado: {removed} clips a la papelera");
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_RETENTION, WPARAM(removed), LPARAM(0));
+                }
+            }
+        });
+    }
+
     fn clip_saved(&self, text: &str) {
         tracing::info!("{text}");
+        self.enforce_retention(self.last_clip.as_ref().map(|(p, _)| p.clone()));
         if self.config.popup {
             let (clip, game) = self.last_clip.clone().map_or((None, String::new()), |(p, g)| (Some(p), g));
             let subtitle = format!("Últimos {} s · {game} · clic para abrir", self.config.clip_seconds);
@@ -486,6 +536,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETTINGS_SAVED => {
             app.reload();
+            LRESULT(0)
+        }
+        WM_RETENTION => {
+            let n = wparam.0;
+            let text = if n == 1 { "Se envió 1 clip antiguo a la papelera".to_string() } else { format!("Se enviaron {n} clips antiguos a la papelera") };
+            app.notify(&format!("{text} (límite de espacio o de días de los ajustes). Los favoritos no se tocan."), false);
             LRESULT(0)
         }
         WM_UPDATE_FOUND => {
@@ -622,12 +678,15 @@ fn main() {
                 spawn_game_watch()
             },
             last_clip: None,
+            trigger_window: Default::default(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
         app.add_icon();
         register_shell_verb();
         spawn_config_watch(hwnd, app.config_path.clone());
         spawn_update_watch(hwnd);
+        // Al arrancar se aplican los límites por si los clips crecieron con Poro cerrado.
+        app.enforce_retention(None);
         app.register_hotkey();
         app.start_recording();
         tracing::info!("Poro iniciado ({})", app.config_path.display());

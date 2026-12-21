@@ -9,7 +9,7 @@
 pub mod custom;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,7 +27,8 @@ const MEL_BANDS: usize = 32;
 const MEL_WINDOW: usize = 76;
 const EMB_FRAMES: usize = 16;
 const EMB_DIM: usize = 96;
-const THRESHOLD: f32 = 0.65;
+/// Probabilidad mínima para contar un frame como acierto, si la configuración no dice otra cosa.
+pub const DEFAULT_THRESHOLD: f32 = 0.65;
 const CONSECUTIVE_FRAMES: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(4);
 
@@ -47,6 +48,11 @@ impl Paths {
         Self { runtime_dll: dir.join("onnxruntime.dll"), model_dir: dir.join("wakeword"), data_dir: dir }
     }
 
+    /// Falsos positivos que el usuario ha marcado en el hub (puede no existir).
+    pub fn extra_negatives(&self) -> PathBuf {
+        self.data_dir.join("extra_neg_embeddings.bin")
+    }
+
     /// Modelo de la frase personalizada del usuario (puede no existir).
     pub fn custom_model(&self) -> PathBuf {
         self.data_dir.join("custom_wakeword.bin")
@@ -55,7 +61,15 @@ impl Paths {
 
 pub struct VoiceHandle {
     stop: Arc<AtomicBool>,
+    threshold: Arc<AtomicU32>,
     join: Option<JoinHandle<()>>,
+}
+
+impl VoiceHandle {
+    /// Cambia el umbral de detección sin reiniciar el hilo.
+    pub fn set_threshold(&self, threshold: f32) {
+        self.threshold.store(threshold.to_bits(), Relaxed);
+    }
 }
 
 impl Drop for VoiceHandle {
@@ -176,6 +190,11 @@ impl Detector {
         self.features.reset();
     }
 
+    /// Los últimos 16 embeddings (16×96 valores): lo que ve el clasificador.
+    pub fn window(&self) -> &[f32] {
+        &self.features.emb_buf
+    }
+
     /// `true` si detecta la frase personalizada del usuario.
     pub fn is_custom(&self) -> bool {
         matches!(self.classifier, Classifier::Linear(_))
@@ -202,9 +221,9 @@ pub struct Trigger {
 
 impl Trigger {
     /// `true` cuando hay que guardar un clip.
-    pub fn update(&mut self, prob: f32, now: Instant) -> bool {
+    pub fn update(&mut self, prob: f32, now: Instant, threshold: f32) -> bool {
         let in_cooldown = self.last.is_some_and(|t| now.duration_since(t) < COOLDOWN);
-        if prob >= THRESHOLD && !in_cooldown {
+        if prob >= threshold && !in_cooldown {
             self.hits += 1;
         } else {
             self.hits = 0;
@@ -223,18 +242,23 @@ pub fn check(paths: &Paths) -> Result<(), String> {
     Detector::new(paths).map(drop)
 }
 
+/// Quien recibe el aviso de disparo: la ventana de 16×96 embeddings que lo provocó.
+pub type OnTrigger = Arc<dyn Fn(&[f32]) + Send + Sync>;
+
 /// Arranca el hilo. `on_trigger` guarda el clip.
-pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: Arc<dyn Fn() + Send + Sync>) -> VoiceHandle {
+pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: OnTrigger, threshold: f32) -> VoiceHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let threshold = Arc::new(AtomicU32::new(threshold.to_bits()));
+    let live = threshold.clone();
     let join = thread::Builder::new()
         .name("voice-trigger".into())
-        .spawn(move || listen(&paths, tap, &on_trigger, &flag))
+        .spawn(move || listen(&paths, tap, &on_trigger, &flag, &live))
         .expect("spawn");
-    VoiceHandle { stop, join: Some(join) }
+    VoiceHandle { stop, threshold, join: Some(join) }
 }
 
-fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &Arc<dyn Fn() + Send + Sync>, stop: &AtomicBool) {
+fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, stop: &AtomicBool, threshold: &AtomicU32) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
@@ -276,9 +300,17 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &Arc<dyn Fn()
             let block: Vec<f32> = pending.drain(..CHUNK).collect();
             match detector.feed(&block) {
                 Ok(prob) => {
-                    if trigger.update(prob, Instant::now()) {
-                        tracing::info!("voz: frase detectada ({prob:.2})");
-                        on_trigger();
+                    // Con la ventana de ajustes abierta se publica la probabilidad, para el medidor.
+                    if custom::monitor_active(paths) {
+                        custom::publish_level(paths, prob);
+                    }
+                    if trigger.update(prob, Instant::now(), f32::from_bits(threshold.load(Relaxed))) {
+                        if custom::is_training(paths) {
+                            tracing::info!("voz: frase detectada mientras se entrena; se ignora");
+                        } else {
+                            tracing::info!("voz: frase detectada ({prob:.2})");
+                            on_trigger(detector.window());
+                        }
                     }
                 }
                 Err(e) => {
@@ -298,19 +330,30 @@ mod tests {
     fn trigger_needs_consecutive_frames_and_respects_cooldown() {
         let mut t = Trigger::default();
         let t0 = Instant::now();
-        assert!(!t.update(0.9, t0));
-        assert!(!t.update(0.9, t0));
-        assert!(!t.update(0.2, t0), "un frame bajo reinicia la cuenta");
-        assert!(!t.update(0.9, t0));
-        assert!(!t.update(0.9, t0));
-        assert!(t.update(0.9, t0));
+        assert!(!t.update(0.9, t0, 0.65));
+        assert!(!t.update(0.9, t0, 0.65));
+        assert!(!t.update(0.2, t0, 0.65), "un frame bajo reinicia la cuenta");
+        assert!(!t.update(0.9, t0, 0.65));
+        assert!(!t.update(0.9, t0, 0.65));
+        assert!(t.update(0.9, t0, 0.65));
         // Dentro de los 4 s no cuenta nada.
         for _ in 0..10 {
-            assert!(!t.update(0.99, t0 + Duration::from_secs(2)));
+            assert!(!t.update(0.99, t0 + Duration::from_secs(2), 0.65));
         }
         let later = t0 + Duration::from_secs(5);
-        assert!(!t.update(0.9, later));
-        assert!(!t.update(0.9, later));
-        assert!(t.update(0.9, later));
+        assert!(!t.update(0.9, later, 0.65));
+        assert!(!t.update(0.9, later, 0.65));
+        assert!(t.update(0.9, later, 0.65));
+    }
+
+    #[test]
+    fn threshold_decides_what_counts_as_a_hit() {
+        let mut t = Trigger::default();
+        let t0 = Instant::now();
+        for _ in 0..3 {
+            assert!(!t.update(0.7, t0, 0.8), "por debajo del umbral no cuenta");
+        }
+        let fired = (0..3).map(|_| t.update(0.7, t0, 0.5)).last().unwrap();
+        assert!(fired, "con un umbral más bajo la misma probabilidad dispara");
     }
 }

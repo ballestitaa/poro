@@ -1,5 +1,6 @@
 //! Tipos comunes: reloj QPC, paquetes codificados, snapshot y configuración.
 
+pub mod retention;
 pub mod update;
 
 use std::path::{Path, PathBuf};
@@ -83,7 +84,7 @@ pub enum StretchMode {
     Letterbox,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColorConfig {
     /// LUT 3D `.cube` opcional.
@@ -113,7 +114,7 @@ impl Default for ColorConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VideoEncoderConfig {
     /// Lienzo de salida; 0x0 = resolución nativa del monitor al arrancar.
@@ -136,11 +137,14 @@ pub struct VoiceConfig {
     /// Guardar un clip al decir «poro clipea eso». (Las claves antiguas `phrase` y
     /// `cooldown_seconds` de configuraciones anteriores se ignoran.)
     pub enabled: bool,
+    /// Probabilidad mínima (0.45 a 0.85) para dar por buena la frase: más baja detecta más
+    /// fácil y se equivoca más; más alta exige hablar claro.
+    pub threshold: f32,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, threshold: 0.65 }
     }
 }
 
@@ -277,7 +281,7 @@ pub fn default_tracks() -> Vec<TrackConfig> {
     ]
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Índice de monitor entre los conectados a la GPU NVIDIA.
@@ -298,6 +302,8 @@ pub struct Config {
     pub video: VideoEncoderConfig,
     pub color: ColorConfig,
     pub voice: VoiceConfig,
+    /// Borrado automático de clips antiguos (desactivado por defecto).
+    pub retention: retention::RetentionConfig,
     /// Pistas de audio, en el orden en que se muxean. Vacío = clips sin audio.
     pub tracks: Vec<TrackConfig>,
 }
@@ -316,6 +322,7 @@ impl Default for Config {
             video: VideoEncoderConfig::default(),
             color: ColorConfig::default(),
             voice: VoiceConfig::default(),
+            retention: retention::RetentionConfig::default(),
             tracks: default_tracks(),
         }
     }
@@ -329,6 +336,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let v = &self.video;
         let fail = |m: &str| Err(ConfigError(m.into()));
+        if !(0.45..=0.85).contains(&self.voice.threshold) {
+            return fail("voice.threshold debe estar entre 0.45 y 0.85");
+        }
         if !(1..=240).contains(&v.fps) {
             return fail("video.fps debe estar en 1..=240");
         }
@@ -484,5 +494,24 @@ mod tests {
         assert!(TrackConfig::system(" ").validate().is_err());
         let many = Config { tracks: (0..9).map(|i| TrackConfig::system(&format!("t{i}"))).collect(), ..Default::default() };
         assert!(many.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod voice_threshold_tests {
+    use super::*;
+
+    #[test]
+    fn threshold_defaults_and_stays_in_range() {
+        let mut config = Config::default();
+        assert_eq!(config.voice.threshold, 0.65);
+        assert!(config.validate().is_ok());
+        config.voice.threshold = 0.9;
+        assert!(config.validate().is_err());
+        config.voice.threshold = 0.3;
+        assert!(config.validate().is_err());
+        // Un config.toml antiguo, sin la clave, sigue valiendo.
+        let old: Config = toml::from_str("[voice]\nenabled = true\n").unwrap();
+        assert_eq!(old.voice.threshold, 0.65);
     }
 }

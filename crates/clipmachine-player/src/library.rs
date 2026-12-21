@@ -430,18 +430,7 @@ pub fn date_text(t: SystemTime) -> String {
 
 /// Manda el archivo a la papelera de reciclaje.
 pub fn recycle(path: &Path) -> bool {
-    use windows::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
-    };
-    let mut from: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
-    from.extend([0, 0]);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: windows::core::PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0) as u16,
-        ..Default::default()
-    };
-    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
+    clipmachine_core::retention::recycle(path)
 }
 
 #[cfg(test)]

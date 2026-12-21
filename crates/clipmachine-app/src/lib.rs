@@ -87,7 +87,7 @@ impl Recorder {
     /// de la primera pista de micrófono (sin abrir otro stream) y llama a `on_voice`.
     pub fn start_with_voice(
         config: Config,
-        on_voice: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_voice: Option<clipmachine_voice::OnTrigger>,
     ) -> Result<Self, RecorderError> {
         config.validate()?;
         clipmachine_capture::init_process_dpi_awareness();
@@ -133,7 +133,7 @@ impl Recorder {
             if let Some(on_voice) = on_voice.as_ref().filter(|_| config.voice.enabled && voice.is_none()) {
                 if track.kind == TrackKind::Microphone {
                     let (tap_tx, tap_rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
-                    voice = Some(clipmachine_voice::spawn(clipmachine_voice::Paths::beside_exe(), tap_rx, on_voice.clone()));
+                    voice = Some(clipmachine_voice::spawn(clipmachine_voice::Paths::beside_exe(), tap_rx, on_voice.clone(), config.voice.threshold));
                     tap = Some(tap_tx);
                 }
             }
@@ -260,6 +260,13 @@ impl Recorder {
     pub fn stop(mut self) -> StatsSnapshot {
         self.shutdown();
         self.stats.snapshot()
+    }
+
+    /// Cambia el umbral de la voz sin reiniciar nada.
+    pub fn set_voice_threshold(&self, threshold: f32) {
+        if let Some(v) = &self.voice {
+            v.set_threshold(threshold);
+        }
     }
 
     fn shutdown(&mut self) {

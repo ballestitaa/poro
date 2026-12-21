@@ -6,7 +6,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 
 - **Captura de pantalla completa** con la GPU NVIDIA (NVENC, H.264) y un buffer circular en RAM (unos 100 MB con la configuración por defecto).
 - **Pistas de audio separadas** dentro del mismo MP4: todo el sistema, un micrófono concreto, una aplicación (`Discord.exe`, `Spotify.exe`...) o el juego en primer plano, que se detecta solo. Cada una con su dispositivo y su ganancia automática.
-- **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime). Desde el hub, «Entrenar voz» te deja usar tu propia frase: grabas 8 tomas y se entrena en local en un segundo; un botón vuelve a «poro clipea eso».
+- **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime). Desde el hub, «Entrenar voz» te deja crear tus propias frases: grabas 8 tomas, las escuchas, regrabas las que no te gusten y se entrena en local en un segundo. Puedes guardar varias frases y activar una cada vez; un botón vuelve a «poro clipea eso».
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
 - **Aviso estilo Medal** al guardar (tarjeta arriba a la derecha y un sonido), que también sale en tus grabaciones.
 - **Hub de clips** (`poro-hub.exe`): biblioteca con miniaturas ordenadas por juego, búsqueda, **favoritos** con su propia pestaña, y el reproductor/editor en la misma ventana (una línea por pista de audio con su volumen, silencio y solo; exporta una copia con los ajustes sin recodificar el vídeo; renombrar y eliminar a la papelera). La barra superior muestra si Poro está grabando y los atajos activos.
@@ -59,3 +59,11 @@ ONNX Runtime (MIT) y openWakeWord (Apache 2.0; modelos base `melspectrogram` y `
 ## Actualizaciones
 
 Poro comprueba en GitHub si hay una versión nueva al abrir el hub y cada 6 horas (la bandeja avisa con un globo). Si la hay, el hub muestra una franja con el botón «Actualizar ahora», que descarga el instalador, verifica su huella SHA-256 y actualiza conservando tus ajustes.
+
+## Ajustes útiles
+
+- **Sensibilidad de la voz** (ajustes → Voz): un slider con un medidor en vivo de lo que oye el detector.
+- **Espacio en disco** (ajustes → Clips): tope en GB y/o días; lo más antiguo va a la papelera y los favoritos nunca se borran.
+- **Copiar para Discord** (detalle de un clip): deja el clip en el portapapeles, reducido a menos de 10 MB si hace falta (necesita [ffmpeg](https://ffmpeg.org/) instalado, por ejemplo con `winget install Gyan.FFmpeg`).
+- **Fue un falso positivo** (detalle de un clip guardado por voz): enseña al detector de tu frase personalizada a no repetir ese error.
+

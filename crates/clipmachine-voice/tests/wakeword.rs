@@ -27,7 +27,7 @@ fn fires(detector: &mut Detector, samples: &[f32]) -> bool {
     let mut fired = false;
     for block in audio.as_chunks::<1280>().0 {
         let prob = detector.feed(block).unwrap();
-        fired |= trigger.update(prob, Instant::now());
+        fired |= trigger.update(prob, Instant::now(), clipmachine_voice::DEFAULT_THRESHOLD);
     }
     fired
 }
@@ -77,9 +77,9 @@ fn spawned_thread_fires_on_a_real_recording() {
     let (mut tx, rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
     let fired = Arc::new(AtomicU32::new(0));
     let counter = fired.clone();
-    let _handle = clipmachine_voice::spawn(p, rx, Arc::new(move || {
+    let _handle = clipmachine_voice::spawn(p, rx, Arc::new(move |_: &[f32]| {
         counter.fetch_add(1, SeqCst);
-    }));
+    }), clipmachine_voice::DEFAULT_THRESHOLD);
     for block in pcm.chunks(4800) {
         while tx.slots() < block.len() {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -119,7 +119,7 @@ fn custom_phrase_trains_from_eight_takes() {
     let positives = wavs(&pos, "davefx");
     let takes: Vec<Vec<f32>> = positives[..8].iter().map(take).collect();
     let started = Instant::now();
-    let report = clipmachine_voice::custom::train_custom(&p, &takes).expect("entrena");
+    let report = clipmachine_voice::custom::train_to(&p, &takes, &p.custom_model()).expect("entrena");
     println!(
         "entrenado en {:?}: {} positivos, {} negativos, media positivos {:.2}, falsos {:.3}",
         started.elapsed(), report.positives, report.negatives, report.positive_mean, report.negative_false_rate

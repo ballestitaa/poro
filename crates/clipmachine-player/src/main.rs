@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod discord;
 mod export;
 mod library;
 mod mp4;
@@ -82,6 +83,14 @@ enum UpdateState {
     Failed(String),
 }
 
+/// Resultado de «Copiar para Discord», que se hace en un hilo.
+enum DiscordState {
+    Idle,
+    Working,
+    Done(String),
+    Failed(String),
+}
+
 /// Mira en GitHub si hay una release nueva al abrir el hub y luego cada 6 horas.
 fn spawn_update_check(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
     let _ = std::thread::Builder::new()
@@ -129,6 +138,9 @@ struct App {
     settings_child: Option<std::process::Child>,
     logo: egui::TextureHandle,
     update: Arc<Mutex<UpdateState>>,
+    discord: Arc<Mutex<DiscordState>>,
+    /// Aviso tras marcar un clip como falso positivo (texto, es_error).
+    fp_message: Option<(String, bool)>,
     /// Ventana para entrenar la frase de voz, mientras está abierta.
     voice_modal: Option<voice_train::Modal>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
@@ -232,6 +244,10 @@ impl App {
         self.loaded = None;
         self.confirm_delete = false;
         self.export_open = false;
+        if let Ok(mut d) = self.discord.lock() {
+            *d = DiscordState::Idle;
+        }
+        self.fp_message = None;
         match load(path, ctx) {
             Ok(l) => {
                 self.error = None;
@@ -299,6 +315,11 @@ impl App {
         self.loaded = None;
         match std::fs::rename(&old, &new) {
             Ok(()) => {
+                // La ventana del disparo (si la hay) acompaña al clip.
+                let _ = std::fs::rename(
+                    clipmachine_voice::custom::trigger_sidecar(&old),
+                    clipmachine_voice::custom::trigger_sidecar(&new),
+                );
                 self.lib.moved(&old, &new);
                 self.lib.rescan();
                 self.open(&new, ctx);
@@ -313,8 +334,15 @@ impl App {
     fn delete_current(&mut self) {
         let Some(l) = self.loaded.take() else { return };
         let path = l.path.clone();
+        if self.lib.is_favorite(&path) {
+            // Los favoritos no se eliminan: hay que quitarles la estrella antes.
+            self.loaded = Some(l);
+            self.error = Some("Es un clip favorito: quítale la estrella para poder eliminarlo".into());
+            return;
+        }
         drop(l);
         if library::recycle(&path) {
+            let _ = std::fs::remove_file(clipmachine_voice::custom::trigger_sidecar(&path));
             self.back();
         } else {
             self.error = Some("No se pudo mandar el clip a la papelera".into());
@@ -327,8 +355,12 @@ impl App {
         if let Ok(cfg) = clipmachine_core::Config::load(&self.exe_dir.join("config.toml")) {
             self.status.hotkey = cfg.hotkey.clone();
             self.status.clip_seconds = cfg.clip_seconds;
-            let phrase = if self.exe_dir.join("custom_wakeword.bin").exists() { "tu frase" } else { "poro clipea eso" };
-            self.status.voice = cfg.voice.enabled.then(|| phrase.to_string());
+            let phrase = if self.exe_dir.join("custom_wakeword.bin").exists() {
+                voice_train::active_phrase(&self.exe_dir).unwrap_or_else(|| "tu frase".to_string())
+            } else {
+                "poro clipea eso".to_string()
+            };
+            self.status.voice = cfg.voice.enabled.then_some(phrase);
             self.lib.set_root(cfg.output_dir);
         }
         self.status.disk_free = disk_free(self.lib.root());
@@ -690,6 +722,8 @@ enum DetailAction {
     None,
     Favorite,
     Export,
+    Discord,
+    FalsePositive,
     Reveal,
     Rename,
     Delete,
@@ -1568,11 +1602,14 @@ impl App {
                             .color(MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Espacio: reproducir  ·  ←/→: ±5 s  ·  Esc: volver")
-                                .color(MUTED)
-                                .small(),
-                        );
+                        // La ayuda de teclas solo se muestra si hay sitio.
+                        if ui.available_width() > 420.0 {
+                            ui.label(
+                                RichText::new("Espacio: reproducir  ·  ←/→: ±5 s  ·  Esc: volver")
+                                    .color(MUTED)
+                                    .small(),
+                            );
+                        }
                         if let Some(e) = &l.output.error {
                             ui.label(
                                 RichText::new(format!("sin audio: {e}"))
@@ -1584,7 +1621,8 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ruler(ui, l.duration_us, l.shared.position_us(), &mut seek_to);
-                let visible = (l.names.len().min(4) as f32) * (LANE_H + 5.0);
+                // Con la ventana baja las pistas ceden altura al vídeo (como mucho un cuarto de la ventana).
+                let visible = ((l.names.len().min(4) as f32) * (LANE_H + 5.0)).min(ctx.screen_rect().height() * 0.25);
                 egui::ScrollArea::vertical()
                     .min_scrolled_height(visible)
                     .max_height(visible)
@@ -1618,8 +1656,10 @@ impl App {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // En ventanas estrechas el panel cede espacio al vídeo (entre 240 y 310 px).
+        let side_w = (ctx.screen_rect().width() * 0.3).clamp(240.0, 310.0);
         egui::SidePanel::right("details")
-            .exact_width(310.0)
+            .exact_width(side_w)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -1627,6 +1667,8 @@ impl App {
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ctx, |ui| {
+              // Con la ventana baja, el panel entero se desplaza en vez de cortar los botones.
+              egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.label(
                     RichText::new("Detalles")
                         .size(19.0)
@@ -1654,6 +1696,76 @@ impl App {
                     action = DetailAction::Rename;
                 }
                 ui.add_space(10.0);
+                let w = ui.available_width();
+                if action_button(ui, ic::EXPORT, "Exportar copia", w, Kind::Primary).clicked() {
+                    action = DetailAction::Export;
+                }
+                ui.add_space(6.0);
+                let state = self.discord.lock().ok();
+                let working = state.as_deref().is_some_and(|s| matches!(s, DiscordState::Working));
+                let label = if working { "Preparando para Discord…" } else { "Copiar para Discord" };
+                if action_button(ui, ic::OPEN, label, w, Kind::Normal).clicked() && !working {
+                    action = DetailAction::Discord;
+                }
+                match state.as_deref() {
+                    Some(DiscordState::Done(m)) => {
+                        ui.label(RichText::new(m).size(12.0).color(GOOD));
+                    }
+                    Some(DiscordState::Failed(m)) => {
+                        ui.label(RichText::new(m).size(12.0).color(DANGER));
+                    }
+                    _ => {}
+                }
+                // Solo los clips guardados por voz tienen la ventana del disparo.
+                if clipmachine_voice::custom::trigger_sidecar(&path).exists()
+                    && action_button(ui, ic::DELETE, "Fue un falso positivo", w, Kind::Normal)
+                        .on_hover_text("Poro no debió guardar este clip: se tendrá en cuenta al entrenar tu frase")
+                        .clicked()
+                {
+                    action = DetailAction::FalsePositive;
+                }
+                if let Some((m, is_error)) = &self.fp_message {
+                    ui.label(RichText::new(m).size(12.0).color(if *is_error { DANGER } else { GOOD }));
+                }
+                ui.add_space(6.0);
+                if action_button(
+                    ui,
+                    if favorite { ic::STAR_FILL } else { ic::STAR_OUT },
+                    if favorite { "Quitar de favoritos" } else { "Añadir a favoritos" },
+                    w,
+                    Kind::Normal,
+                )
+                .clicked()
+                {
+                    action = DetailAction::Favorite;
+                }
+                ui.add_space(6.0);
+                // «Mostrar en la carpeta» y «Eliminar» comparten fila para que quepan en ventanas bajas.
+                if favorite || !self.confirm_delete {
+                    ui.horizontal(|ui| {
+                        if action_button(ui, ic::FOLDER, "Mostrar en la carpeta", w - 44.0, Kind::Normal).clicked() {
+                            action = DetailAction::Reveal;
+                        }
+                        if action_button(ui, ic::DELETE, "", 36.0, Kind::Danger)
+                            .on_hover_text(if favorite { "Los favoritos no se pueden eliminar: quita antes la estrella" } else { "Eliminar" })
+                            .clicked()
+                            && !favorite
+                        {
+                            self.confirm_delete = true;
+                        }
+                    });
+                } else {
+                    ui.label(RichText::new("Va a la papelera de reciclaje.").size(12.0).color(MUTED));
+                    ui.horizontal(|ui| {
+                        if action_button(ui, ic::DELETE, "Sí, eliminar", (w - 8.0) / 2.0, Kind::Danger).clicked() {
+                            action = DetailAction::Delete;
+                        }
+                        if action_button(ui, "", "Cancelar", (w - 8.0) / 2.0, Kind::Normal).clicked() {
+                            self.confirm_delete = false;
+                        }
+                    });
+                }
+                ui.add_space(14.0);
                 if let Some(m) = &meta {
                     if let Ok(t) = m.modified() {
                         detail_row(ui, "FECHA", &library::date_text(t));
@@ -1682,63 +1794,7 @@ impl App {
                     ui.colored_label(DANGER, e);
                 }
 
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    let w = ui.available_width();
-                    if self.confirm_delete {
-                        ui.label(
-                            RichText::new("Va a la papelera de reciclaje.")
-                                .size(12.0)
-                                .color(MUTED),
-                        );
-                        ui.horizontal(|ui| {
-                            if action_button(
-                                ui,
-                                ic::DELETE,
-                                "Sí, eliminar",
-                                (w - 8.0) / 2.0,
-                                Kind::Danger,
-                            )
-                            .clicked()
-                            {
-                                action = DetailAction::Delete;
-                            }
-                            if action_button(ui, "", "Cancelar", (w - 8.0) / 2.0, Kind::Normal)
-                                .clicked()
-                            {
-                                self.confirm_delete = false;
-                            }
-                        });
-                    } else if action_button(ui, ic::DELETE, "Eliminar", w, Kind::Danger).clicked() {
-                        self.confirm_delete = true;
-                    }
-                    if action_button(ui, ic::FOLDER, "Mostrar en la carpeta", w, Kind::Normal)
-                        .clicked()
-                    {
-                        action = DetailAction::Reveal;
-                    }
-                    if action_button(
-                        ui,
-                        if favorite {
-                            ic::STAR_FILL
-                        } else {
-                            ic::STAR_OUT
-                        },
-                        if favorite {
-                            "Quitar de favoritos"
-                        } else {
-                            "Añadir a favoritos"
-                        },
-                        w,
-                        Kind::Normal,
-                    )
-                    .clicked()
-                    {
-                        action = DetailAction::Favorite;
-                    }
-                    if action_button(ui, ic::EXPORT, "Exportar copia", w, Kind::Primary).clicked() {
-                        action = DetailAction::Export;
-                    }
-                });
+              });
             });
 
         let mut toggle_play = false;
@@ -1780,6 +1836,36 @@ impl App {
             DetailAction::None => {}
             DetailAction::Favorite => self.lib.toggle_favorite(&path),
             DetailAction::Export => self.export_open = true,
+            DetailAction::FalsePositive => {
+                let result = clipmachine_voice::custom::read_trigger_window(&path)
+                    .ok_or_else(|| "este clip no guarda el audio del disparo".to_string())
+                    .and_then(|w| clipmachine_voice::custom::add_extra_negative(&clipmachine_voice::Paths::beside_exe(), &w));
+                self.fp_message = Some(match result {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(clipmachine_voice::custom::trigger_sidecar(&path));
+                        ("Anotado. Se usará la próxima vez que guardes una frase (Entrenar voz → Editar → Guardar y activar).".to_string(), false)
+                    }
+                    Err(e) => (format!("No se pudo anotar: {e}"), true),
+                });
+            }
+            DetailAction::Discord => {
+                let (state, ctx) = (self.discord.clone(), ctx.clone());
+                let (clip, seconds, tracks) = (path.clone(), l.duration_us as f64 / 1e6, l.names.len());
+                if let Ok(mut st) = state.lock() {
+                    *st = DiscordState::Working;
+                }
+                std::thread::spawn(move || {
+                    let result = discord::prepare(&clip, seconds, tracks).and_then(|file| {
+                        discord::copy_file_to_clipboard(&file)?;
+                        let mb = std::fs::metadata(&file).map_or(0.0, |m| m.len() as f64 / 1e6);
+                        Ok(format!("Copiado ({mb:.1} MB): pégalo en Discord con Ctrl+V."))
+                    });
+                    if let Ok(mut st) = state.lock() {
+                        *st = result.map_or_else(DiscordState::Failed, DiscordState::Done);
+                    }
+                    ctx.request_repaint();
+                });
+            }
             DetailAction::Reveal => {
                 let _ = std::process::Command::new("explorer")
                     .arg(format!("/select,{}", path.display()))
@@ -2124,6 +2210,8 @@ fn main() -> eframe::Result {
                 logo: logo_texture(&cc.egui_ctx),
                 update: update_state,
                 voice_modal: None,
+                discord: Arc::new(Mutex::new(DiscordState::Idle)),
+                fp_message: None,
                 view: (Page::Library, None),
                 view_since: std::time::Instant::now(),
                 fade: 1.0,

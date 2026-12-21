@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use crate::{Features, Paths, CHUNK, EMB_DIM, EMB_FRAMES, THRESHOLD};
+use crate::{Features, Paths, CHUNK, DEFAULT_THRESHOLD as THRESHOLD, EMB_DIM, EMB_FRAMES};
 
 /// Tamaño del vector de entrada: 16 embeddings de 96 valores.
 pub const FEATURES: usize = EMB_FRAMES * EMB_DIM;
@@ -27,6 +27,8 @@ const LEARNING_RATE: f32 = 0.05;
 const L2: f32 = 0.01;
 
 const MAGIC: &[u8; 4] = b"PWK1";
+/// Veces que se repite cada falso positivo marcado por el usuario al entrenar.
+const EXTRA_REPEAT: usize = 8;
 
 /// `sigmoid(w · x + b)`.
 pub struct LinearModel {
@@ -239,18 +241,117 @@ pub fn take_windows(features: &mut Features, pcm: &[f32]) -> Result<Vec<f32>, St
     Ok(out)
 }
 
-/// Entrena con las tomas del usuario y guarda `custom_wakeword.bin`. Tarda menos de un segundo
-/// sin contar la carga de los modelos.
-pub fn train_custom(paths: &Paths, takes: &[Vec<f32>]) -> Result<Report, String> {
+/// Entrena con las tomas del usuario y guarda el modelo en `out`. Tarda menos de un segundo
+/// sin contar la carga de los modelos. Para usarlo hay que copiarlo a `Paths::custom_model`.
+pub fn train_to(paths: &Paths, takes: &[Vec<f32>], out: &Path) -> Result<Report, String> {
     let mut features = Features::new(paths)?;
     let mut pos = Vec::new();
     for (i, take) in takes.iter().enumerate() {
         pos.extend(take_windows(&mut features, take).map_err(|e| format!("toma {}: {e}", i + 1))?);
     }
-    let neg = load_negatives(&paths.model_dir.join("neg_embeddings.bin"))?;
+    let mut neg = load_negatives(&paths.model_dir.join("neg_embeddings.bin"))?;
+    // Los falsos positivos que el usuario ha marcado pesan más que un negativo normal: cada uno
+    // se repite para que no se pierda entre las 2000 ventanas de base.
+    if let Ok(extra) = load_negatives(&paths.extra_negatives()) {
+        for _ in 0..EXTRA_REPEAT {
+            neg.extend_from_slice(&extra);
+        }
+    }
     let (model, report) = train(&pos, &neg);
-    model.save(&paths.custom_model())?;
+    model.save(out)?;
     Ok(report)
+}
+
+const TRAINING_FLAG: &str = "voice_training.lock";
+/// Cuánto tiempo vale el aviso de «entrenando» desde la última vez que se renovó.
+const TRAINING_FLAG_LIFE: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Avisa a la bandeja de que se están grabando tomas: mientras el aviso esté vigente no guarda
+/// clips por voz (si no, la frase que dices para entrenar guardaría un clip). Hay que renovarlo
+/// mientras se graba; caduca solo si el hub se cierra.
+pub fn mark_training(paths: &Paths) {
+    let _ = std::fs::write(paths.data_dir.join(TRAINING_FLAG), b"");
+}
+
+/// Quita el aviso de [`mark_training`].
+pub fn clear_training(paths: &Paths) {
+    let _ = std::fs::remove_file(paths.data_dir.join(TRAINING_FLAG));
+}
+
+/// `true` si hay un aviso de entrenamiento reciente.
+pub fn is_training(paths: &Paths) -> bool {
+    std::fs::metadata(paths.data_dir.join(TRAINING_FLAG))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < TRAINING_FLAG_LIFE))
+}
+
+/// Archivo con la ventana de disparo de un clip guardado por voz, junto al clip.
+pub fn trigger_sidecar(clip: &Path) -> std::path::PathBuf {
+    clip.with_extension("emb")
+}
+
+/// Guarda la ventana (16×96 valores) que provocó el disparo del clip.
+pub fn write_trigger_window(clip: &Path, window: &[f32]) -> Result<(), String> {
+    if window.len() != FEATURES {
+        return Err("ventana de tamaño inesperado".into());
+    }
+    let bytes: Vec<u8> = window.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(trigger_sidecar(clip), bytes).map_err(|e| e.to_string())
+}
+
+/// Lee la ventana guardada con [`write_trigger_window`], si el clip la tiene.
+pub fn read_trigger_window(clip: &Path) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(trigger_sidecar(clip)).ok()?;
+    (bytes.len() == FEATURES * 4).then(|| bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
+}
+
+/// Añade una ventana a `extra_neg_embeddings.bin` (mismo formato que `neg_embeddings.bin`):
+/// el usuario la marcó como falso positivo y las próximas calibraciones la tendrán en cuenta.
+pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
+    if window.len() != FEATURES {
+        return Err("ventana de tamaño inesperado".into());
+    }
+    let file = paths.extra_negatives();
+    let mut all = if file.exists() { load_negatives(&file)? } else { Vec::new() };
+    all.extend_from_slice(window);
+    let mut bytes = Vec::with_capacity(8 + all.len() * 4);
+    bytes.extend_from_slice(&((all.len() / FEATURES) as u32).to_le_bytes());
+    bytes.extend_from_slice(&(FEATURES as u32).to_le_bytes());
+    bytes.extend(all.iter().flat_map(|v| v.to_le_bytes()));
+    let tmp = file.with_extension("tmp");
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &file)).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+const MONITOR_FLAG: &str = "voice_monitor.flag";
+const LEVEL_FILE: &str = "voice_level.txt";
+const MONITOR_LIFE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// La ventana de ajustes lo renueva mientras muestra el medidor: el hilo de voz solo publica
+/// la probabilidad actual mientras el aviso es reciente (así no escribe a disco para nada).
+pub fn mark_monitor(paths: &Paths) {
+    let _ = std::fs::write(paths.data_dir.join(MONITOR_FLAG), b"");
+}
+
+pub fn monitor_active(paths: &Paths) -> bool {
+    fresh(&paths.data_dir.join(MONITOR_FLAG), MONITOR_LIFE)
+}
+
+/// Guarda la probabilidad que acaba de dar el detector (la lee [`read_level`]).
+pub fn publish_level(paths: &Paths, prob: f32) {
+    let _ = std::fs::write(paths.data_dir.join(LEVEL_FILE), format!("{prob:.3}"));
+}
+
+/// Última probabilidad publicada, si es reciente.
+pub fn read_level(paths: &Paths) -> Option<f32> {
+    let file = paths.data_dir.join(LEVEL_FILE);
+    if !fresh(&file, MONITOR_LIFE) {
+        return None;
+    }
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+fn fresh(path: &Path, life: std::time::Duration) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < life))
 }
 
 /// Borra la frase personalizada: vuelve a «poro clipea eso».
@@ -301,6 +402,39 @@ mod tests {
         std::fs::write(&path, b"basura").unwrap();
         assert!(LinearModel::load(&path).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn false_positives_accumulate_in_the_extra_file() {
+        let dir = std::env::temp_dir().join("poro_test_extra_neg");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
+        assert!(add_extra_negative(&paths, &[0.0; 10]).is_err());
+        add_extra_negative(&paths, &vec![0.5; FEATURES]).unwrap();
+        add_extra_negative(&paths, &vec![-1.0; FEATURES]).unwrap();
+        let back = load_negatives(&paths.extra_negatives()).unwrap();
+        assert_eq!(back.len(), 2 * FEATURES);
+        assert_eq!((back[0], back[FEATURES]), (0.5, -1.0));
+        let clip = dir.join("clip.mp4");
+        write_trigger_window(&clip, &vec![0.25; FEATURES]).unwrap();
+        assert_eq!(read_trigger_window(&clip).unwrap()[7], 0.25);
+        assert!(read_trigger_window(&dir.join("otro.mp4")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn training_flag_silences_the_trigger_only_while_it_is_fresh() {
+        let dir = std::env::temp_dir().join("poro_test_training_flag");
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
+        clear_training(&paths);
+        assert!(!is_training(&paths));
+        mark_training(&paths);
+        assert!(is_training(&paths));
+        clear_training(&paths);
+        assert!(!is_training(&paths));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

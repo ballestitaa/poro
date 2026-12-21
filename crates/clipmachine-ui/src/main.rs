@@ -130,6 +130,39 @@ impl App {
         }
     }
 
+    /// Guarda solo el umbral de voz en `config.toml` (sin los demás cambios sin guardar de esta
+    /// ventana) para que la bandeja lo aplique al momento.
+    fn apply_threshold(&mut self) {
+        if let Ok(mut disk) = Config::load(&self.path) {
+            disk.voice.threshold = self.cfg.voice.threshold;
+            let _ = disk.save(&self.path);
+        }
+    }
+
+    /// Barra con la probabilidad que está sacando el detector ahora mismo y una marca en el
+    /// umbral: cuando la barra pasa de la marca, cuenta como acierto.
+    fn level_meter(&self, ui: &mut egui::Ui) {
+        let paths = clipmachine_voice::Paths::beside_exe();
+        clipmachine_voice::custom::mark_monitor(&paths);
+        let prob = clipmachine_voice::custom::read_level(&paths);
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(520.0), 16.0), egui::Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 8.0, FIELD);
+        let threshold = self.cfg.voice.threshold;
+        if let Some(prob) = prob {
+            let fill = egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + rect.width() * prob.clamp(0.0, 1.0), rect.bottom()));
+            p.rect_filled(fill, 8.0, if prob >= threshold { Color32::from_rgb(90, 200, 120) } else { ACCENT });
+        }
+        let x = rect.left() + rect.width() * threshold;
+        p.line_segment([egui::pos2(x, rect.top() - 2.0), egui::pos2(x, rect.bottom() + 2.0)], Stroke::new(2.0_f32, Color32::from_rgb(255, 190, 90)));
+        let text = match prob {
+            Some(prob) => format!("Ahora: {:.0} %  ·  umbral: {:.0} %", prob * 100.0, threshold * 100.0),
+            None => "Sin señal: Poro tiene que estar grabando y con la voz activada".to_string(),
+        };
+        ui.label(RichText::new(text).size(12.0).color(MUTED));
+    }
+
     fn save(&mut self) {
         match self.cfg.validate().and_then(|()| self.cfg.save(&self.path)) {
             Ok(()) => std::process::exit(EXIT_SAVED),
@@ -379,11 +412,47 @@ impl eframe::App for App {
                         }
                     });
                 });
+                        ui.add_space(14.0);
+                        card(ui, "Espacio en disco", "Borra solos los clips más antiguos (van a la papelera). Los favoritos nunca se borran", |ui| {
+                            let mut gb_on = self.cfg.retention.max_gb.is_some();
+                            toggle(ui, &mut gb_on, "Limitar el espacio que ocupan los clips");
+                            if gb_on != self.cfg.retention.max_gb.is_some() {
+                                self.cfg.retention.max_gb = gb_on.then_some(20.0);
+                            }
+                            if let Some(gb) = &mut self.cfg.retention.max_gb {
+                                row(ui, "Máximo", |ui| {
+                                    ui.add(egui::DragValue::new(gb).range(1.0..=2000.0).speed(0.5).suffix(" GB"));
+                                });
+                            }
+                            ui.add_space(4.0);
+                            let mut days_on = self.cfg.retention.max_days.is_some();
+                            toggle(ui, &mut days_on, "Borrar los clips de más de cierto tiempo");
+                            if days_on != self.cfg.retention.max_days.is_some() {
+                                self.cfg.retention.max_days = days_on.then_some(30);
+                            }
+                            if let Some(days) = &mut self.cfg.retention.max_days {
+                                row(ui, "Antigüedad máxima", |ui| {
+                                    ui.add(egui::DragValue::new(days).range(1..=3650).suffix(" días"));
+                                });
+                            }
+                            ui.label(RichText::new("Se aplica al abrir Poro y cada vez que se guarda un clip.").size(12.0).color(MUTED));
+                        });
                     }
                     Section::Voice => {
                 card(ui, "Voz", "Di «poro clipea eso» y se guarda el clip, sin tocar el teclado", |ui| {
                     toggle(ui, &mut self.cfg.voice.enabled, "Activar guardado por voz");
                     ui.label(RichText::new("Usa el micrófono de las pistas de audio y se detecta sin conexión. Tras un clip, espera 4 s antes de aceptar otro.").size(12.0).color(MUTED));
+                    ui.add_space(8.0);
+                    row(ui, "Sensibilidad", |ui| {
+                        let slider = ui.add(egui::Slider::new(&mut self.cfg.voice.threshold, 0.45..=0.85).step_by(0.01).fixed_decimals(2));
+                        // Al soltar el slider se aplica en vivo: la bandeja cambia el umbral sin reiniciarse.
+                        if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
+                            self.apply_threshold();
+                        }
+                    });
+                    ui.label(RichText::new("Más bajo detecta la frase más fácil pero se equivoca más; más alto exige decirla claro.").size(12.0).color(MUTED));
+                    ui.add_space(6.0);
+                    self.level_meter(ui);
                 });
                     }
                     Section::Alerts => {
