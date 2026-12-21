@@ -7,6 +7,7 @@ clip_seconds = 30             # segundos hacia atrás que incluye cada clip
 buffer_seconds = 35           # memoria de vídeo guardada en RAM (>= clip_seconds); más segundos = más RAM
 hotkey = "F9"                 # atajo global: F1..F24, A-Z, 0-9, con Ctrl+/Alt+/Shift+/Win+
 popup = true                  # tarjeta de aviso al guardar un clip (clic: abre el editor)
+giant_poro = true             # broma: un poro gigante ocupa la pantalla un momento al guardar un clip
 sound = true                  # sonido al guardar un clip
 monitor = 0                   # índice entre los monitores de la GPU NVIDIA
 stretch = "force_fill"        # "force_fill" (estira) o "letterbox" (barras negras)

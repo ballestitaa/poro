@@ -5,9 +5,11 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod covers;
 mod discord;
 mod export;
 mod library;
+mod library_ui;
 mod mp4;
 mod theme;
 mod video;
@@ -20,11 +22,10 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, Color32, RichText, Stroke};
 
 use audio::{db_to_gain, Output, Shared, Track, PEAK_BINS};
-use library::{Clip, Library};
+use library::Library;
 use theme::{
-    action_button, anim, ic, icon, logo_texture, mix, paint_icon, paint_logo, window_icon, Kind,
-    ACCENT, ACCENT_HOVER, BG, BORDER, CARD, CARD_HOVER, DANGER, FIELD, GOOD, MUTED, ON_ACCENT, PANEL,
-    RAIL, SELECTED, STAR, TEXT,
+    action_button, anim, bold, ic, icon, icon_button, logo_texture, mix, window_icon, Kind, ACCENT, ACCENT_HOVER, BG, BORDER, CARD, DANGER, FIELD, GOOD, MUTED,
+    ON_ACCENT, PANEL, STAR, TEXT,
 };
 use video::{Cmd, Video};
 
@@ -72,6 +73,7 @@ struct ExportState {
 enum Page {
     Library,
     Favorites,
+    Voice,
     Detail,
 }
 
@@ -119,11 +121,14 @@ struct Status {
     disk_free: Option<u64>,
     hotkey: String,
     voice: Option<String>,
+    /// Dudas del detector sin responder.
+    doubts: usize,
 }
 
 struct App {
     exe_dir: PathBuf,
     lib: Library,
+    covers: covers::Covers,
     page: Page,
     back_to: Page,
     game_filter: Option<String>,
@@ -132,7 +137,6 @@ struct App {
     error: Option<String>,
     export_open: bool,
     export: ExportState,
-    confirm_delete: bool,
     rename_buf: String,
     last_scan: std::time::Instant,
     last_status: std::time::Instant,
@@ -147,8 +151,18 @@ struct App {
     fp_ask_delete: bool,
     /// Reentrenamiento de la frase en marcha tras marcar un clip como correcto o falso positivo.
     retrain: Option<std::sync::mpsc::Receiver<Result<clipmachine_voice::custom::Retrained, String>>>,
-    /// Ventana para entrenar la frase de voz, mientras está abierta.
-    voice_modal: Option<voice_train::Modal>,
+    /// Página «Tu voz», mientras se está en ella.
+    voice: Option<voice_train::VoicePage>,
+    peek: egui::TextureHandle,
+    hero: egui::TextureHandle,
+    layout: library_ui::View,
+    selection: std::collections::HashSet<PathBuf>,
+    /// Clips que se borrarán si se confirma.
+    pending_delete: Vec<PathBuf>,
+    toast: Option<(String, bool, std::time::Instant)>,
+    fullscreen: bool,
+    /// Captura de un fotograma en marcha.
+    still: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
     view: (Page, Option<String>),
     view_since: std::time::Instant,
@@ -248,7 +262,6 @@ impl App {
     /// Abre un clip en la vista de detalle (reproductor y editor) de esta misma ventana.
     fn open(&mut self, path: &Path, ctx: &egui::Context) {
         self.loaded = None;
-        self.confirm_delete = false;
         self.export_open = false;
         self.export.trim = None;
         if let Ok(mut d) = self.discord.lock() {
@@ -270,12 +283,13 @@ impl App {
         if self.page != Page::Detail {
             self.back_to = self.page;
         }
+        self.voice = None;
+        self.selection.clear();
         self.page = Page::Detail;
     }
 
     fn back(&mut self) {
         self.loaded = None;
-        self.confirm_delete = false;
         self.error = None;
         self.page = if self.back_to == Page::Detail {
             Page::Library
@@ -283,6 +297,62 @@ impl App {
             self.back_to
         };
         self.lib.rescan();
+    }
+
+    /// Cambia de página soltando lo que solo vive en la que se deja.
+    fn go_to(&mut self, page: Page) {
+        if page != Page::Voice {
+            self.voice = None;
+        }
+        self.selection.clear();
+        self.page = page;
+        if page != Page::Library {
+            self.game_filter = None;
+        }
+    }
+
+    fn voice_page(&mut self) -> &mut voice_train::VoicePage {
+        let dir = &self.exe_dir;
+        self.voice.get_or_insert_with(|| {
+            let config = clipmachine_core::Config::load(&dir.join("config.toml")).ok();
+            voice_train::VoicePage::new(config.as_ref())
+        })
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    /// Guarda como PNG, junto al clip y a tamaño completo, el fotograma que se está viendo.
+    fn capture_still(&mut self, ctx: &egui::Context) {
+        let Some(l) = &self.loaded else { return };
+        if self.still.is_some() {
+            return;
+        }
+        let (path, us, ctx) = (l.path.clone(), l.shared.position_us(), ctx.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let out = path.with_file_name(format!("{stem}_{:.2}s.png", us as f64 / 1e6));
+            let result = video::init_thread()
+                .and_then(|()| video::still(&path, us))
+                .and_then(|f| library::write_png(&out, f.width, f.height, &f.rgba).ok_or_else(|| "no se pudo escribir el PNG".to_string()))
+                .and_then(|()| discord::copy_file_to_clipboard(&out))
+                .map(|()| out);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.still = Some(rx);
+    }
+
+    fn poll_still(&mut self, _ctx: &egui::Context) {
+        let Some(result) = self.still.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        self.still = None;
+        match result {
+            Ok(_) => self.toast("Captura guardada junto al clip y copiada", false),
+            Err(e) => self.toast(&format!("No se pudo capturar: {e}"), true),
+        }
     }
 
     fn open_settings(&mut self) {
@@ -371,6 +441,12 @@ impl App {
             self.status.voice = cfg.voice.enabled.then_some(phrase);
             self.lib.set_root(cfg.output_dir);
         }
+        self.status.doubts = if voice_train::active_phrase(&self.exe_dir).is_some() {
+            let paths = clipmachine_voice::Paths::beside_exe();
+            clipmachine_voice::custom::list_doubts(&paths).iter().filter(|d| d.said.is_none()).count()
+        } else {
+            0
+        };
         self.status.disk_free = disk_free(self.lib.root());
         self.last_status = std::time::Instant::now();
     }
@@ -382,6 +458,13 @@ impl App {
             return;
         };
         let _ = std::fs::remove_file(&file);
+        if text.trim() == VOICE_ARG {
+            if self.page == Page::Detail {
+                self.back();
+            }
+            self.go_to(Page::Voice);
+            return;
+        }
         let path = PathBuf::from(text.trim());
         if !text.trim().is_empty() && path.exists() {
             self.open(&path, ctx);
@@ -759,16 +842,13 @@ fn disk_free(dir: &Path) -> Option<u64> {
     Some(free)
 }
 
-#[derive(PartialEq)]
-enum CardAction {
-    None,
-    Open,
-    Favorite,
-}
-
-#[derive(PartialEq)]
 enum DetailAction {
     None,
+    Back,
+    /// Abrir otro clip (el anterior o el siguiente).
+    Go(Option<PathBuf>),
+    Fullscreen,
+    Still,
     Favorite,
     Export,
     Discord,
@@ -776,391 +856,23 @@ enum DetailAction {
     Correct,
     Reveal,
     Rename,
+    /// Preguntar antes de borrar.
     Delete,
+    DeleteNow,
 }
 
-/// Tarjeta de un clip: miniatura con duración, estrella de favorito, nombre y metadatos.
-fn clip_card(ui: &mut egui::Ui, clip: &Clip, favorite: bool, w: f32, index: usize) -> CardAction {
-    let thumb_h = (w - 16.0) * 9.0 / 16.0;
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(w, thumb_h + 16.0 + 54.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    // Aparición: cada tarjeta se desvanece y sube un poco, escalonadas por posición.
-    let now = ui.input(|i| i.time);
-    let born = ui.data_mut(|d| *d.get_temp_mut_or_insert_with(resp.id.with("born"), || now));
-    let appear = ((now - born - (index.min(10) as f64) * 0.035) / 0.32).clamp(0.0, 1.0) as f32;
-    let appear = egui::emath::easing::cubic_out(appear);
-    if appear < 1.0 {
-        ui.ctx().request_repaint();
-    }
-    let t = anim(ui.ctx(), (resp.id, "hover"), hovered, 0.16);
-    if t > 0.0 && t < 1.0 {
-        ui.ctx().request_repaint();
-    }
-    let rect = rect.translate(egui::vec2(0.0, (1.0 - appear) * 14.0 - 3.0 * t));
-    let mut painter = ui.painter().clone();
-    painter.set_opacity(appear);
-    painter.rect_filled(rect, 12.0, mix(CARD, CARD_HOVER, t));
-    painter.rect_stroke(rect, 12.0, Stroke::new(1.0_f32, BORDER), egui::StrokeKind::Inside);
-    if t > 0.0 {
-        painter.rect_stroke(
-            rect,
-            12.0,
-            Stroke::new(1.5_f32, ACCENT.gamma_multiply(t)),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let thumb = egui::Rect::from_min_size(
-        rect.min + egui::vec2(8.0, 8.0),
-        egui::vec2(w - 16.0, thumb_h),
-    );
-    match &clip.thumb {
-        Some(tex) => {
-            // La miniatura se acerca un poco al pasar el ratón.
-            let z = 0.035 * t;
-            let uv = egui::Rect::from_min_max(egui::pos2(z, z), egui::pos2(1.0 - z, 1.0 - z));
-            painter.add(egui::epaint::RectShape::filled(
-                thumb,
-                8.0,
-                Color32::WHITE,
-            ).with_texture(tex.id(), uv));
-        }
-        None => {
-            painter.rect_filled(thumb, 8.0, FIELD);
-            paint_icon(
-                &painter,
-                thumb.center(),
-                ic::LIBRARY,
-                30.0,
-                MUTED.gamma_multiply(0.6),
-            );
-        }
-    }
-    if let Some(d) = clip.duration_us {
-        let galley = painter.layout_no_wrap(
-            library::duration_text(d),
-            egui::FontId::proportional(12.5),
-            Color32::WHITE,
-        );
-        let badge = egui::Rect::from_min_size(
-            egui::pos2(
-                thumb.max.x - galley.size().x - 18.0,
-                thumb.max.y - galley.size().y - 12.0,
-            ),
-            galley.size() + egui::vec2(12.0, 6.0),
-        );
-        painter.rect_filled(badge, 6.0, Color32::from_black_alpha(190));
-        painter.galley(badge.min + egui::vec2(6.0, 3.0), galley, Color32::WHITE);
-    }
-    // Estrella de favorito: siempre visible si lo es; si no, solo al pasar el ratón.
-    let star = egui::Rect::from_center_size(
-        egui::pos2(thumb.max.x - 22.0, thumb.min.y + 22.0),
-        egui::vec2(32.0, 32.0),
-    );
-    let star_resp = ui.interact(
-        star,
-        ui.id().with(("star", &clip.path)),
-        egui::Sense::click(),
-    );
-    let star_t = anim(ui.ctx(), (resp.id, "star"), star_resp.hovered(), 0.12);
-    if favorite || hovered {
-        painter.circle_filled(
-            star.center(),
-            16.0 + 2.0 * star_t,
-            Color32::from_black_alpha((150.0 + 70.0 * star_t) as u8),
-        );
-        paint_icon(
-            &painter,
-            star.center(),
-            if favorite {
-                ic::STAR_FILL
-            } else {
-                ic::STAR_OUT
-            },
-            16.0,
-            if favorite { STAR } else { Color32::WHITE },
-        );
-    }
-    let text_x = rect.min.x + 12.0;
-    let clip_rect = egui::Rect::from_min_max(
-        egui::pos2(text_x, thumb.max.y + 6.0),
-        egui::pos2(rect.max.x - 10.0, rect.max.y),
-    );
-    let tp = painter.with_clip_rect(clip_rect);
-    let name = clip
-        .path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    tp.text(
-        egui::pos2(text_x, thumb.max.y + 11.0),
-        egui::Align2::LEFT_TOP,
-        name,
-        egui::FontId::proportional(14.5),
-        TEXT,
-    );
-    paint_icon(
-        &tp,
-        egui::pos2(text_x + 7.0, thumb.max.y + 41.0),
-        ic::GAME,
-        13.0,
-        MUTED,
-    );
-    let meta = format!(
-        "{}  ·  {}  ·  {}",
-        clip.game,
-        library::size_text(clip.size),
-        library::ago_text(clip.modified)
-    );
-    tp.text(
-        egui::pos2(text_x + 20.0, thumb.max.y + 33.0),
-        egui::Align2::LEFT_TOP,
-        meta,
-        egui::FontId::proportional(12.0),
-        MUTED,
-    );
-
-    if star_resp.clicked() {
-        CardAction::Favorite
-    } else if resp.clicked() {
-        CardAction::Open
-    } else {
-        CardAction::None
-    }
-}
-
-/// Botón redondo de la barra de iconos de la izquierda.
-fn rail_button(ui: &mut egui::Ui, glyph: &str, selected: bool, tip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::click());
-    let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
-    let sel = anim(ui.ctx(), (resp.id, "sel"), selected, 0.2);
-    if hover > 0.0 && hover < 1.0 || sel > 0.0 && sel < 1.0 {
-        ui.ctx().request_repaint();
-    }
-    let p = ui.painter();
-    let c = rect.center();
-    p.circle_filled(c, 23.0 * (0.8 + 0.2 * hover.max(sel)), mix(RAIL, Color32::from_rgb(27, 37, 51), hover));
-    if sel > 0.0 {
-        p.circle_filled(c, 23.0 * sel, SELECTED);
-        p.circle_stroke(
-            c,
-            23.0 * sel,
-            Stroke::new(1.0_f32, Color32::from_rgb(90, 130, 170).gamma_multiply(sel)),
-        );
-    }
-    paint_icon(
-        p,
-        c,
-        glyph,
-        20.0 + 1.5 * hover,
-        mix(mix(MUTED, TEXT, hover), Color32::WHITE, sel),
-    );
-    resp.on_hover_text(tip).clicked()
-}
-
-/// Fila de la barra lateral de la biblioteca: icono, texto y recuento.
-fn nav_row(
-    ui: &mut egui::Ui,
-    glyph: &str,
-    text: &str,
-    count: Option<usize>,
-    selected: bool,
-) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-    let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered(), 0.14);
-    let sel = anim(ui.ctx(), (resp.id, "sel"), selected, 0.2);
-    if hover > 0.0 && hover < 1.0 || sel > 0.0 && sel < 1.0 {
-        ui.ctx().request_repaint();
-    }
-    let p = ui.painter();
-    p.rect_filled(
-        rect,
-        8.0,
-        mix(
-            mix(PANEL, Color32::from_rgb(27, 37, 51), hover),
-            SELECTED,
-            sel,
-        ),
-    );
-    // Barra blanca a la izquierda que crece al seleccionar.
-    if sel > 0.0 {
-        let h = 18.0 * sel;
-        p.rect_filled(
-            egui::Rect::from_center_size(
-                rect.left_center() + egui::vec2(3.0, 0.0),
-                egui::vec2(3.0, h),
-            ),
-            2.0,
-            ACCENT,
-        );
-    }
-    let color = mix(Color32::from_rgb(196, 210, 226), Color32::WHITE, sel);
-    paint_icon(
-        p,
-        rect.left_center() + egui::vec2(20.0 + 2.0 * sel, 0.0),
-        glyph,
-        16.0,
-        mix(MUTED, ACCENT, sel.max(hover * 0.6)),
-    );
-    p.with_clip_rect(rect.with_max_x(rect.max.x - 40.0)).text(
-        rect.left_center() + egui::vec2(40.0 + 2.0 * sel, 0.0),
-        egui::Align2::LEFT_CENTER,
-        text,
-        egui::FontId::proportional(14.5),
-        color,
-    );
-    if let Some(n) = count {
-        p.text(
-            rect.right_center() - egui::vec2(14.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
-            n.to_string(),
-            egui::FontId::proportional(12.5),
-            MUTED,
-        );
-    }
-    resp.clicked()
-}
-
-fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(14.0);
-    ui.label(RichText::new(text).size(11.5).color(MUTED).strong());
-    ui.add_space(4.0);
-}
-
-/// Tecla (cuadro oscuro) seguida de lo que hace, como en la barra superior de Medal.
-fn key_chip(ui: &mut egui::Ui, key: &str, label: &str) {
-    egui::Frame::new()
-        .fill(FIELD)
-        .corner_radius(7.0)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(key).size(12.5).strong().color(TEXT));
-        });
-    ui.label(
-        RichText::new(label)
-            .size(14.0)
-            .color(Color32::from_rgb(207, 220, 234)),
-    );
+fn detail_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(bold(text, 11.0).color(MUTED));
 }
 
 fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.label(RichText::new(label).size(11.5).color(MUTED).strong());
+    ui.spacing_mut().item_spacing.y = 2.0;
+    detail_label(ui, label);
     ui.label(RichText::new(value).size(13.5).color(TEXT));
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 }
 
 impl App {
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        let mut go_back = false;
-        let mut start = false;
-        let mut train_voice = false;
-        egui::TopBottomPanel::top("top")
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (logo, lresp) =
-                        ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                    let hover = anim(ctx, "logo-hover", lresp.hovered(), 0.18);
-                    if hover > 0.0 && hover < 1.0 {
-                        ctx.request_repaint();
-                    }
-                    // El poro se agranda un poco al pasar el ratón.
-                    let size = 34.0 + 5.0 * hover;
-                    paint_logo(
-                        ui.painter(),
-                        &self.logo,
-                        egui::Rect::from_center_size(logo.center(), egui::vec2(size, size)),
-                    );
-                    ui.add_space(6.0);
-                    if self.page == Page::Detail {
-                        if action_button(ui, ic::BACK, "Biblioteca", 124.0, Kind::Normal).clicked()
-                        {
-                            go_back = true;
-                        }
-                        ui.add_space(6.0);
-                    }
-                    // Estado siempre visible: grabando o no, y los atajos activos.
-                    let (dot, text) = if self.status.tray_running {
-                        (GOOD, "Grabando")
-                    } else {
-                        (DANGER, "Sin grabar")
-                    };
-                    ui.label(icon(ic::GAME, 18.0, MUTED));
-                    // Punto de estado: si graba, late suavemente.
-                    let pulse = if self.status.tray_running {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                        0.65 + 0.35 * (ctx.input(|i| i.time) as f32 * 3.2).sin()
-                    } else {
-                        1.0
-                    };
-                    ui.label(RichText::new("●").size(11.0).color(dot.gamma_multiply(pulse)));
-                    ui.label(
-                        RichText::new(text)
-                            .size(14.0)
-                            .color(Color32::from_rgb(207, 220, 234)),
-                    );
-                    if !self.status.tray_running
-                        && ui
-                            .add(egui::Button::new("Iniciar").corner_radius(8.0))
-                            .on_hover_text("Arranca Poro en la bandeja")
-                            .clicked()
-                    {
-                        start = true;
-                    }
-                    ui.add_space(10.0);
-                    key_chip(
-                        ui,
-                        &self.status.hotkey,
-                        &format!("Clip {} s", self.status.clip_seconds),
-                    );
-                    ui.add_space(6.0);
-                    match &self.status.voice {
-                        Some(p) => {
-                            egui::Frame::new()
-                                .fill(FIELD)
-                                .corner_radius(7.0)
-                                .inner_margin(egui::Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.label(icon(ic::MIC, 13.0, ACCENT));
-                                });
-                            ui.label(
-                                RichText::new(format!("«{p}»"))
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(207, 220, 234)),
-                            );
-                        }
-                        None => {
-                            ui.label(RichText::new("Voz desactivada").size(13.0).color(MUTED));
-                        }
-                    }
-                    if self.status.voice.is_some()
-                        && ui
-                            .add(egui::Button::new("Entrenar voz").corner_radius(8.0))
-                            .on_hover_text("Graba 8 tomas para que Poro te entienda con tu propia frase")
-                            .clicked()
-                    {
-                        train_voice = true;
-                    }
-                });
-            });
-        if go_back {
-            self.back();
-        }
-        if start {
-            self.start_tray();
-            self.status.tray_running = true;
-        }
-        if train_voice && self.voice_modal.is_none() {
-            let config = clipmachine_core::Config::load(&self.exe_dir.join("config.toml")).ok();
-            self.voice_modal = Some(voice_train::Modal::new(config.as_ref()));
-        }
-    }
-
     /// Franja bajo la barra superior cuando hay una versión nueva: un botón la instala.
     fn update_banner(&mut self, ctx: &egui::Context) {
         let mut install: Option<clipmachine_core::update::Release> = None;
@@ -1276,654 +988,298 @@ impl App {
         }
     }
 
-    /// Barra estrecha de iconos de la izquierda.
-    fn rail(&mut self, ctx: &egui::Context) {
-        let mut nav: Option<Page> = None;
-        let mut settings = false;
-        egui::SidePanel::left("rail")
-            .exact_width(70.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(RAIL)
-                    .inner_margin(egui::Margin::symmetric(12, 12)),
-            )
-            .show(ctx, |ui| {
-                let in_library = self.page == Page::Library
-                    || (self.page == Page::Detail && self.back_to == Page::Library);
-                let in_favs = self.page == Page::Favorites
-                    || (self.page == Page::Detail && self.back_to == Page::Favorites);
-                if rail_button(ui, ic::LIBRARY, in_library, "Biblioteca") {
-                    nav = Some(Page::Library);
-                }
-                if rail_button(ui, ic::STAR_OUT, in_favs, "Favoritos") {
-                    nav = Some(Page::Favorites);
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if rail_button(ui, ic::SETTINGS, false, "Ajustes") {
-                        settings = true;
-                    }
-                });
-            });
-        if let Some(page) = nav {
-            if self.page == Page::Detail {
-                self.back();
-            }
-            self.page = page;
-            self.game_filter = None;
-        }
-        if settings {
-            self.open_settings();
-        }
-    }
-
-    /// Panel de la biblioteca: Todos, Favoritos, juegos y almacenamiento.
-    fn library_panel(&mut self, ctx: &egui::Context) {
-        let games = self.lib.games();
-        let total = self.lib.clips.len();
-        let favs = self.lib.favorite_count();
-        let used = self.lib.total_size();
-        let mut nav: Option<(Page, Option<String>)> = None;
-        let mut folder = false;
-        egui::SidePanel::left("nav")
-            .exact_width(236.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Biblioteca")
-                        .size(19.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(10.0);
-                if nav_row(
-                    ui,
-                    ic::GRID,
-                    "Todos",
-                    Some(total),
-                    self.page == Page::Library && self.game_filter.is_none(),
-                ) {
-                    nav = Some((Page::Library, None));
-                }
-                if nav_row(
-                    ui,
-                    ic::STAR_OUT,
-                    "Favoritos",
-                    Some(favs),
-                    self.page == Page::Favorites,
-                ) {
-                    nav = Some((Page::Favorites, None));
-                }
-                section_label(ui, "JUEGOS");
-                let list_h = (ui.available_height() - 120.0).max(60.0);
-                egui::ScrollArea::vertical()
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (g, n) in &games {
-                            let glyph = if g == "Escritorio" {
-                                ic::DESKTOP
-                            } else {
-                                ic::GAME
-                            };
-                            if nav_row(
-                                ui,
-                                glyph,
-                                g,
-                                Some(*n),
-                                self.page == Page::Library
-                                    && self.game_filter.as_deref() == Some(g.as_str()),
-                            ) {
-                                nav = Some((Page::Library, Some(g.clone())));
-                            }
-                        }
-                        if games.is_empty() {
-                            ui.label(RichText::new("Aún no hay clips").size(12.5).color(MUTED));
-                        }
-                    });
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if action_button(
-                        ui,
-                        ic::FOLDER,
-                        "Abrir carpeta de clips",
-                        ui.available_width(),
-                        Kind::Normal,
-                    )
-                    .clicked()
-                    {
-                        folder = true;
-                    }
-                    ui.add_space(8.0);
-                    let free = self.status.disk_free;
-                    let text = match free {
-                        Some(f) => format!(
-                            "{} usados · {} libres",
-                            library::size_text(used),
-                            library::size_text(f)
-                        ),
-                        None => format!("{} usados", library::size_text(used)),
-                    };
-                    ui.label(RichText::new(text).size(12.5).color(MUTED));
-                    let (bar, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 6.0),
-                        egui::Sense::hover(),
-                    );
-                    ui.painter().rect_filled(bar, 3.0, FIELD);
-                    let frac = free.map_or(0.0, |f| used as f32 / (used + f).max(1) as f32);
-                    ui.painter().rect_filled(
-                        egui::Rect::from_min_size(
-                            bar.min,
-                            egui::vec2((bar.width() * frac).max(4.0), 6.0),
-                        ),
-                        3.0,
-                        ACCENT,
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("ALMACENAMIENTO")
-                            .size(11.5)
-                            .color(MUTED)
-                            .strong(),
-                    );
-                });
-            });
-        if let Some((page, game)) = nav {
-            self.page = page;
-            self.game_filter = game;
-        }
-        if folder {
-            let _ = std::fs::create_dir_all(self.lib.root());
-            let _ = std::process::Command::new("explorer")
-                .arg(self.lib.root())
-                .spawn();
-        }
-    }
-
-    fn library_page(&mut self, ctx: &egui::Context) {
-        let mut open: Option<PathBuf> = None;
-        let mut toggle: Option<PathBuf> = None;
-        let mut import = false;
-        let title = match (&self.page, &self.game_filter) {
-            (Page::Favorites, _) => "Favoritos".to_string(),
-            (_, Some(g)) => g.clone(),
-            _ => "Todos los clips".to_string(),
-        };
-        let fade = self.fade;
-        let needle = self.search.trim().to_lowercase();
-        let visible: Vec<usize> = (0..self.lib.clips.len())
-            .filter(|&i| {
-                let c = &self.lib.clips[i];
-                (self.page != Page::Favorites || self.lib.is_favorite(&c.path))
-                    && self.game_filter.as_ref().is_none_or(|g| *g == c.game)
-                    && (needle.is_empty()
-                        || c.path
-                            .file_stem()
-                            .is_some_and(|s| s.to_string_lossy().to_lowercase().contains(&needle))
-                        || c.game.to_lowercase().contains(&needle))
-            })
-            .collect();
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin {
-                left: 24,
-                right: 10,
-                top: 16,
-                bottom: 0,
-            }))
-            .show(ctx, |ui| {
-                ui.set_opacity(fade);
-                ui.add_space((1.0 - fade) * 10.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(&title)
-                            .size(24.0)
-                            .strong()
-                            .color(Color32::WHITE),
-                    );
-                    ui.label(
-                        RichText::new(if visible.len() == 1 {
-                            "1 clip".to_string()
-                        } else {
-                            format!("{} clips", visible.len())
-                        })
-                        .size(13.0)
-                        .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(14.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Buscar clips o juegos")
-                                .desired_width(230.0)
-                                .margin(egui::vec2(10.0, 10.0)),
-                        );
-                        if action_button(ui, ic::OPEN, "Abrir archivo", 140.0, Kind::Normal)
-                            .clicked()
-                        {
-                            import = true;
-                        }
-                    });
-                });
-                ui.add_space(12.0);
-
-                if self.lib.clips.is_empty() {
-                    onboarding(ui, &self.status);
-                    return;
-                }
-                if visible.is_empty() {
-                    ui.add_space(70.0);
-                    ui.vertical_centered(|ui| {
-                        paint_icon_label(
-                            ui,
-                            if self.page == Page::Favorites {
-                                ic::STAR_OUT
-                            } else {
-                                ic::SEARCH
-                            },
-                        );
-                        let msg = if self.page == Page::Favorites {
-                            "Aún no tienes favoritos"
-                        } else {
-                            "Ningún clip coincide"
-                        };
-                        ui.label(RichText::new(msg).size(18.0).color(TEXT));
-                        if self.page == Page::Favorites {
-                            ui.label(
-                                RichText::new("Pulsa la estrella de un clip para guardarlo aquí")
-                                    .color(MUTED),
-                            );
-                        }
-                    });
-                    return;
-                }
-
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let gap = 16.0;
-                        let avail = ui.available_width() - 18.0;
-                        let cols = (((avail + gap) / (270.0 + gap)).floor() as usize).max(1);
-                        let w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).min(440.0);
-                        // Grupos por juego, en el orden del clip más reciente de cada uno.
-                        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-                        for &i in &visible {
-                            let g = &self.lib.clips[i].game;
-                            match groups.iter_mut().find(|(n, _)| n == g) {
-                                Some((_, v)) => v.push(i),
-                                None => groups.push((g.clone(), vec![i])),
-                            }
-                        }
-                        let mut n = 0;
-                        for (game, idxs) in &groups {
-                            ui.horizontal(|ui| {
-                                ui.label(icon(
-                                    if game == "Escritorio" {
-                                        ic::DESKTOP
-                                    } else {
-                                        ic::GAME
-                                    },
-                                    18.0,
-                                    ACCENT,
-                                ));
-                                ui.label(RichText::new(game).size(17.0).strong().color(TEXT));
-                                ui.label(
-                                    RichText::new(idxs.len().to_string())
-                                        .size(13.0)
-                                        .color(MUTED),
-                                );
-                            });
-                            ui.add_space(6.0);
-                            for row in idxs.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for &i in row {
-                                        let c = &self.lib.clips[i];
-                                        n += 1;
-                                        match clip_card(ui, c, self.lib.is_favorite(&c.path), w, n) {
-                                            CardAction::Open => open = Some(c.path.clone()),
-                                            CardAction::Favorite => toggle = Some(c.path.clone()),
-                                            CardAction::None => {}
-                                        }
-                                    }
-                                });
-                                ui.add_space(gap - 4.0);
-                            }
-                            ui.add_space(12.0);
-                        }
-                    });
-            });
-
-        if let Some(p) = toggle {
-            self.lib.toggle_favorite(&p);
-        }
-        if let Some(p) = open {
-            self.open(&p, ctx);
-        }
-        if import {
-            self.open_dialog(ctx);
-        }
-    }
-
     fn detail_page(&mut self, ctx: &egui::Context) {
         let mut seek_to: Option<u64> = None;
         let mut action = DetailAction::None;
         let fade = self.fade;
+        let fullscreen = self.fullscreen;
+        let (previous, next) = self.loaded.as_ref().map_or((None, None), |l| self.neighbours(&l.path));
         let Some(l) = &mut self.loaded else {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            let mut back = false;
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(BG)).show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 3.0);
-                    ui.label(RichText::new("No se pudo abrir el clip").size(20.0));
+                    ui.label(bold("No se pudo abrir el clip", 20.0));
                     if let Some(e) = &self.error {
                         ui.colored_label(DANGER, e);
                     }
+                    ui.add_space(10.0);
+                    back = action_button(ui, ic::BACK, "Volver", 120.0, Kind::Normal).clicked();
                 });
             });
+            if back {
+                self.back();
+            }
             return;
         };
 
-        egui::TopBottomPanel::bottom("lanes")
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::symmetric(18, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if play_button(ui, l.playing).clicked() {
-                        let p = !l.playing;
-                        l.set_playing(p);
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(time_text(l.shared.position_us()))
-                            .monospace()
-                            .size(22.0)
-                            .color(Color32::WHITE),
-                    );
-                    ui.label(
-                        RichText::new(format!("/ {}", time_text(l.duration_us)))
-                            .monospace()
-                            .size(15.0)
-                            .color(MUTED),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // La ayuda de teclas solo se muestra si hay sitio.
-                        if ui.available_width() > 420.0 {
-                            ui.label(
-                                RichText::new("Espacio: reproducir  ·  ←/→: ±5 s  ·  Esc: volver")
-                                    .color(MUTED)
-                                    .small(),
-                            );
+        let path = l.path.clone();
+        let favorite = self.lib.is_favorite(&path);
+        let meta = std::fs::metadata(&path).ok();
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let game = self.lib.clips.iter().find(|c| c.path == path).map(|c| c.game.clone()).unwrap_or_else(|| {
+            path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        });
+
+        if !fullscreen {
+            egui::TopBottomPanel::top("cabecera")
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 4 }))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if icon_button(ui, ic::BACK, TEXT, "Volver (Esc)").clicked() {
+                            action = DetailAction::Back;
                         }
-                        if let Some(e) = &l.output.error {
-                            ui.label(
-                                RichText::new(format!("sin audio: {e}"))
-                                    .color(DANGER)
-                                    .small(),
-                            );
-                        }
+                        ui.add_space(2.0);
+                        // Los botones van primero para que un nombre largo no los empuje fuera.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if action_button(ui, ic::EXPORT, if self.export.trim.is_some() { "Exportar recorte" } else { "Exportar" }, if self.export.trim.is_some() { 176.0 } else { 124.0 }, Kind::Primary).clicked() {
+                                action = DetailAction::Export;
+                            }
+                            let working = self.discord.lock().is_ok_and(|s| matches!(*s, DiscordState::Working));
+                            if action_button(ui, ic::COPY, if working { "Preparando…" } else { "Para Discord" }, 142.0, Kind::Normal)
+                                .on_hover_text("Copia el clip en menos de 10 MB para pegarlo con Ctrl+V")
+                                .clicked()
+                                && !working
+                            {
+                                action = DetailAction::Discord;
+                            }
+                            if icon_button(ui, if favorite { ic::STAR_FILL } else { ic::STAR_OUT }, if favorite { STAR } else { TEXT }, if favorite { "Quitar de favoritos" } else { "Añadir a favoritos" }).clicked() {
+                                action = DetailAction::Favorite;
+                            }
+                            if icon_button(ui, ic::FOLDER, TEXT, "Mostrar en la carpeta").clicked() {
+                                action = DetailAction::Reveal;
+                            }
+                            if icon_button(ui, ic::DELETE, DANGER, "Eliminar").clicked() {
+                                action = DetailAction::Delete;
+                            }
+                            ui.add_space(8.0);
+                            ui.add_enabled_ui(next.is_some(), |ui| {
+                                if icon_button(ui, ic::NEXT, TEXT, "Clip siguiente (Av Pág)").clicked() {
+                                    action = DetailAction::Go(next.clone());
+                                }
+                            });
+                            ui.add_enabled_ui(previous.is_some(), |ui| {
+                                if icon_button(ui, ic::PREV, TEXT, "Clip anterior (Re Pág)").clicked() {
+                                    action = DetailAction::Go(previous.clone());
+                                }
+                            });
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(bold(&stem, 17.0).color(Color32::WHITE)).truncate());
+                            });
+                        });
                     });
                 });
-                ui.add_space(8.0);
-                let total = l.duration_us as f32 / 1e6;
-                ui.horizontal(|ui| {
-                    let now = l.shared.position_us() as f32 / 1e6;
-                    ui.label(RichText::new("Recorte").color(MUTED).small());
-                    if ui.button("Empezar aquí").on_hover_text("Tecla I").clicked() {
-                        set_trim(&mut self.export.trim, total, Some(now), None);
-                    }
-                    if ui.button("Acabar aquí").on_hover_text("Tecla O").clicked() {
-                        set_trim(&mut self.export.trim, total, None, Some(now));
-                    }
-                    if let Some((a, b)) = self.export.trim {
-                        if ui.button("Quitar").clicked() {
-                            self.export.trim = None;
+
+            egui::TopBottomPanel::bottom("lanes")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(18, 12)))
+                .show(ctx, |ui| {
+                    let total = l.duration_us as f32 / 1e6;
+                    ui.horizontal(|ui| {
+                        if play_button(ui, l.playing).clicked() {
+                            let p = !l.playing;
+                            l.set_playing(p);
                         }
-                        ui.label(RichText::new(format!("{a:.1} s – {b:.1} s ({:.1} s)", b - a)).color(STAR).small());
-                    }
-                });
-                ruler(ui, l.duration_us, l.shared.position_us(), &mut seek_to, &mut self.export.trim);
-                // Con la ventana baja las pistas ceden altura al vídeo (como mucho un cuarto de la ventana).
-                let visible = ((l.names.len().min(4) as f32) * (LANE_H + 5.0)).min(ctx.screen_rect().height() * 0.25);
-                egui::ScrollArea::vertical()
-                    .min_scrolled_height(visible)
-                    .max_height(visible)
-                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.label(bold(time_text(l.shared.position_us()), 21.0).color(Color32::WHITE));
+                        ui.label(RichText::new(format!("/ {}", time_text(l.duration_us))).size(15.0).color(MUTED));
+                        ui.add_space(12.0);
+                        let now = l.shared.position_us() as f32 / 1e6;
+                        if action_button(ui, "", "Empezar aquí", 116.0, Kind::Normal).on_hover_text("Recorta lo anterior (tecla I)").clicked() {
+                            set_trim(&mut self.export.trim, total, Some(now), None);
+                        }
+                        if action_button(ui, "", "Acabar aquí", 110.0, Kind::Normal).on_hover_text("Recorta lo posterior (tecla O)").clicked() {
+                            set_trim(&mut self.export.trim, total, None, Some(now));
+                        }
+                        if let Some((a, b)) = self.export.trim {
+                            ui.label(bold(format!("{:.1} s", b - a), 13.5).color(STAR)).on_hover_text(format!("De {a:.1} s a {b:.1} s"));
+                            if icon_button(ui, ic::CLOSE, MUTED, "Quitar el recorte").clicked() {
+                                self.export.trim = None;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, ic::FULLSCREEN, TEXT, "Pantalla completa (F)").clicked() {
+                                action = DetailAction::Fullscreen;
+                            }
+                            if icon_button(ui, ic::CAMERA, TEXT, "Guardar este fotograma como imagen y copiarlo (C)").clicked() {
+                                action = DetailAction::Still;
+                            }
+                            icon_button(ui, ic::HELP, MUTED, "Espacio: reproducir\n← / →: 5 s\n, / .: un fotograma\nI / O: recortar\nM: silenciar todo\nF: pantalla completa\nC: capturar imagen\nRe Pág / Av Pág: otro clip\nEsc: volver");
+                            if let Some(e) = &l.output.error {
+                                ui.label(RichText::new(format!("sin audio: {e}")).color(DANGER).small());
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ruler(ui, l.duration_us, l.shared.position_us(), &mut seek_to, &mut self.export.trim);
+                    // Con la ventana baja las pistas ceden altura al vídeo (como mucho un cuarto de la ventana).
+                    let visible = ((l.names.len().min(4) as f32) * (LANE_H + 5.0)).min(ctx.screen_rect().height() * 0.25);
+                    egui::ScrollArea::vertical().min_scrolled_height(visible).max_height(visible).show(ui, |ui| {
                         for i in 0..l.names.len() {
                             lane(ui, l, i, &mut seek_to);
                             ui.add_space(5.0);
                         }
                     });
-            });
+                });
+
+            // En ventanas estrechas el panel cede espacio al vídeo (entre 220 y 280 px).
+            let side_w = (ctx.screen_rect().width() * 0.22).clamp(220.0, 280.0);
+            egui::SidePanel::right("details")
+                .exact_width(side_w)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 0, right: 18, top: 10, bottom: 14 }))
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                        let compact = |ui: &mut egui::Ui, body: &mut dyn FnMut(&mut egui::Ui)| {
+                            egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(14.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                body(ui);
+                            });
+                            ui.add_space(8.0);
+                        };
+                        // Solo los clips guardados por voz tienen la ventana del disparo.
+                        let by_voice = clipmachine_voice::custom::trigger_sidecar(&path).exists();
+                        if by_voice || self.retrain.is_some() || self.fp_message.is_some() || self.fp_ask_delete {
+                            compact(ui, &mut |ui| {
+                                let w = ui.available_width();
+                                ui.horizontal(|ui| {
+                                    ui.label(icon(ic::MIC, 15.0, ACCENT));
+                                    ui.label(bold("Guardado por voz", 14.5));
+                                });
+                                if by_voice {
+                                    ui.label(RichText::new("¿Dijiste tu frase? Tu respuesta le enseña.").size(12.5).color(MUTED));
+                                    ui.add_space(4.0);
+                                    if action_button(ui, ic::CHECK, "Fue correcto", w, Kind::Normal).clicked() {
+                                        action = DetailAction::Correct;
+                                    }
+                                    if action_button(ui, ic::CLOSE, "Falso positivo", w, Kind::Normal).clicked() {
+                                        action = DetailAction::FalsePositive;
+                                    }
+                                }
+                                if self.retrain.is_some() {
+                                    ui.label(RichText::new("Reentrenando tu frase…").size(12.5).color(MUTED));
+                                }
+                                if let Some((m, is_error)) = &self.fp_message {
+                                    ui.label(RichText::new(m).size(12.5).color(if *is_error { DANGER } else { GOOD }));
+                                }
+                                if self.fp_ask_delete {
+                                    ui.label("¿Quieres borrar el clip?");
+                                    ui.horizontal(|ui| {
+                                        if action_button(ui, "", "Sí, borrar", (w - 8.0) / 2.0, Kind::Danger).clicked() {
+                                            action = DetailAction::DeleteNow;
+                                        }
+                                        if action_button(ui, "", "No", (w - 8.0) / 2.0, Kind::Normal).clicked() {
+                                            self.fp_ask_delete = false;
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                        compact(ui, &mut |ui| {
+                            detail_label(ui, "NOMBRE");
+                            let field = ui.add(egui::TextEdit::singleline(&mut self.rename_buf).desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+                            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if self.rename_buf.trim() != stem && !self.rename_buf.trim().is_empty() {
+                                let clicked = action_button(ui, ic::SAVE, "Renombrar", ui.available_width(), Kind::Normal).clicked();
+                                if clicked || enter {
+                                    action = DetailAction::Rename;
+                                }
+                            }
+                            if let Some(e) = &self.error {
+                                ui.colored_label(DANGER, e);
+                            }
+                            ui.add_space(6.0);
+                            detail_row(ui, "JUEGO", covers::display_name(&game));
+                            if let Some(t) = meta.as_ref().and_then(|m| m.modified().ok()) {
+                                detail_row(ui, "FECHA", &library::date_text(t));
+                            }
+                            if let Some(m) = &meta {
+                                detail_row(ui, "TAMAÑO", &library::size_text(m.len()));
+                            }
+                            detail_row(ui, "RESOLUCIÓN", &format!("{}×{}", l.clip.width, l.clip.height));
+                            detail_row(ui, "PISTAS DE AUDIO", &if l.names.is_empty() { "Ninguna".to_string() } else { l.names.join(", ") });
+                        });
+                    });
+                });
+        }
+
+        let mut toggle_play = false;
+        let frame = if fullscreen { egui::Frame::new().fill(Color32::BLACK) } else { egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 18, right: 14, top: 10, bottom: 14 }) };
+        egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            ui.set_opacity(fade);
+            let area = ui.available_rect_before_wrap();
+            if let Some(t) = &l.texture {
+                let ratio = l.clip.width as f32 / l.clip.height.max(1) as f32;
+                let size = if area.width() / ratio > area.height() { egui::vec2(area.height() * ratio, area.height()) } else { egui::vec2(area.width(), area.width() / ratio) };
+                let video = egui::Rect::from_center_size(area.center(), size);
+                theme::paint_texture(ui.painter(), t, video, if fullscreen { 0.0 } else { 14.0 }, theme::FULL_UV);
+                let resp = ui.interact(video, ui.id().with("video"), egui::Sense::click());
+                toggle_play = resp.clicked();
+                if resp.double_clicked() {
+                    action = DetailAction::Fullscreen;
+                }
+                if !l.playing {
+                    ui.painter().circle_filled(video.center(), 34.0, Color32::from_black_alpha(130));
+                    theme::paint_icon(ui.painter(), video.center() + egui::vec2(2.0, 0.0), ic::PLAY, 28.0, Color32::WHITE);
+                }
+            } else {
+                ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, "Cargando vídeo…", egui::FontId::proportional(14.0), MUTED);
+            }
+            if fullscreen {
+                // Barra de progreso: aparece al mover el ratón y se esconde sola.
+                let moved = ui.input(|i| i.pointer.time_since_last_movement()) < 2.0;
+                let show = anim(ctx, "barra-completa", moved || !l.playing, 0.25);
+                ctx.set_cursor_icon(if moved || !l.playing { egui::CursorIcon::Default } else { egui::CursorIcon::None });
+                if show > 0.0 {
+                    let line = egui::Rect::from_min_max(egui::pos2(area.min.x + 40.0, area.max.y - 44.0), egui::pos2(area.max.x - 40.0, area.max.y - 38.0));
+                    let done = (l.shared.position_us() as f32 / l.duration_us.max(1) as f32).clamp(0.0, 1.0);
+                    let p = ui.painter();
+                    p.rect_filled(line, 3.0, Color32::from_white_alpha(70).gamma_multiply(show));
+                    p.rect_filled(line.with_max_x(line.min.x + line.width() * done), 3.0, ACCENT.gamma_multiply(show));
+                    let text = format!("{} / {}   ·   Esc para salir", time_text(l.shared.position_us()), time_text(l.duration_us));
+                    p.text(line.left_top() - egui::vec2(0.0, 8.0), egui::Align2::LEFT_BOTTOM, text, theme::bold_font(15.0), Color32::WHITE.gamma_multiply(show));
+                    let r = ui.interact(line.expand2(egui::vec2(0.0, 12.0)), ui.id().with("progreso"), egui::Sense::click_and_drag());
+                    if let Some(at) = r.interact_pointer_pos().filter(|_| r.clicked() || r.dragged()) {
+                        let f = ((at.x - line.min.x) / line.width()).clamp(0.0, 1.0);
+                        seek_to = Some((f64::from(f) * l.duration_us as f64) as u64);
+                    }
+                }
+            }
+        });
         if let Some(t) = seek_to {
             l.seek(t);
         }
-
-        let path = l.path.clone();
-        let favorite = self.lib.is_favorite(&path);
-        let meta = std::fs::metadata(&path).ok();
-        let game = self
-            .lib
-            .clips
-            .iter()
-            .find(|c| c.path == path)
-            .map(|c| c.game.clone())
-            .unwrap_or_else(|| {
-                path.parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // En ventanas estrechas el panel cede espacio al vídeo (entre 240 y 310 px).
-        let side_w = (ctx.screen_rect().width() * 0.3).clamp(240.0, 310.0);
-        egui::SidePanel::right("details")
-            .exact_width(side_w)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .inner_margin(egui::Margin::same(18)),
-            )
-            .show(ctx, |ui| {
-              // Con la ventana baja, el panel entero se desplaza en vez de cortar los botones.
-              egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(
-                    RichText::new("Detalles")
-                        .size(19.0)
-                        .strong()
-                        .color(Color32::WHITE),
-                );
-                ui.add_space(12.0);
-                ui.label(RichText::new("NOMBRE").size(11.5).color(MUTED).strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.rename_buf)
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::vec2(10.0, 8.0)),
-                );
-                if self.rename_buf.trim() != stem
-                    && !self.rename_buf.trim().is_empty()
-                    && action_button(
-                        ui,
-                        ic::SAVE,
-                        "Renombrar",
-                        ui.available_width(),
-                        Kind::Normal,
-                    )
-                    .clicked()
-                {
-                    action = DetailAction::Rename;
-                }
-                ui.add_space(10.0);
-                let w = ui.available_width();
-                if action_button(ui, ic::EXPORT, "Exportar copia", w, Kind::Primary).clicked() {
-                    action = DetailAction::Export;
-                }
-                ui.add_space(6.0);
-                let state = self.discord.lock().ok();
-                let working = state.as_deref().is_some_and(|s| matches!(s, DiscordState::Working));
-                let label = if working { "Preparando para Discord…" } else { "Copiar para Discord" };
-                if action_button(ui, ic::OPEN, label, w, Kind::Normal).clicked() && !working {
-                    action = DetailAction::Discord;
-                }
-                match state.as_deref() {
-                    Some(DiscordState::Done(m)) => {
-                        ui.label(RichText::new(m).size(12.0).color(GOOD));
-                    }
-                    Some(DiscordState::Failed(m)) => {
-                        ui.label(RichText::new(m).size(12.0).color(DANGER));
-                    }
-                    _ => {}
-                }
-                // Solo los clips guardados por voz tienen la ventana del disparo.
-                if clipmachine_voice::custom::trigger_sidecar(&path).exists() {
-                    if action_button(ui, ic::STAR_FILL, "Fue correcto", w, Kind::Normal)
-                        .on_hover_text("Dije la frase: Poro aprende de este audio para detectarte mejor")
-                        .clicked()
-                    {
-                        action = DetailAction::Correct;
-                    }
-                    ui.add_space(6.0);
-                    if action_button(ui, ic::DELETE, "Fue un falso positivo", w, Kind::Normal)
-                        .on_hover_text("Poro no debió guardar este clip: aprende a no activarse con este audio")
-                        .clicked()
-                    {
-                        action = DetailAction::FalsePositive;
-                    }
-                }
-                if self.retrain.is_some() {
-                    ui.label(RichText::new("Reentrenando tu frase…").size(12.0).color(MUTED));
-                }
-                if let Some((m, is_error)) = &self.fp_message {
-                    ui.label(RichText::new(m).size(12.0).color(if *is_error { DANGER } else { GOOD }));
-                }
-                if self.fp_ask_delete {
-                    ui.label(RichText::new("¿Quieres borrar el clip?").size(13.0).color(TEXT));
-                    ui.horizontal(|ui| {
-                        if action_button(ui, ic::DELETE, "Sí, borrar", (w - 8.0) / 2.0, Kind::Danger).clicked() {
-                            action = DetailAction::Delete;
-                        }
-                        if action_button(ui, "", "No", (w - 8.0) / 2.0, Kind::Normal).clicked() {
-                            self.fp_ask_delete = false;
-                        }
-                    });
-                }
-                ui.add_space(6.0);
-                if action_button(
-                    ui,
-                    if favorite { ic::STAR_FILL } else { ic::STAR_OUT },
-                    if favorite { "Quitar de favoritos" } else { "Añadir a favoritos" },
-                    w,
-                    Kind::Normal,
-                )
-                .clicked()
-                {
-                    action = DetailAction::Favorite;
-                }
-                ui.add_space(6.0);
-                // «Mostrar en la carpeta» y «Eliminar» comparten fila para que quepan en ventanas bajas.
-                if favorite || !self.confirm_delete {
-                    ui.horizontal(|ui| {
-                        if action_button(ui, ic::FOLDER, "Mostrar en la carpeta", w - 44.0, Kind::Normal).clicked() {
-                            action = DetailAction::Reveal;
-                        }
-                        if action_button(ui, ic::DELETE, "", 36.0, Kind::Danger)
-                            .on_hover_text(if favorite { "Los favoritos no se pueden eliminar: quita antes la estrella" } else { "Eliminar" })
-                            .clicked()
-                            && !favorite
-                        {
-                            self.confirm_delete = true;
-                        }
-                    });
-                } else {
-                    ui.label(RichText::new("Va a la papelera de reciclaje.").size(12.0).color(MUTED));
-                    ui.horizontal(|ui| {
-                        if action_button(ui, ic::DELETE, "Sí, eliminar", (w - 8.0) / 2.0, Kind::Danger).clicked() {
-                            action = DetailAction::Delete;
-                        }
-                        if action_button(ui, "", "Cancelar", (w - 8.0) / 2.0, Kind::Normal).clicked() {
-                            self.confirm_delete = false;
-                        }
-                    });
-                }
-                ui.add_space(14.0);
-                if let Some(m) = &meta {
-                    if let Ok(t) = m.modified() {
-                        detail_row(ui, "FECHA", &library::date_text(t));
-                    }
-                }
-                detail_row(ui, "JUEGO", &game);
-                detail_row(ui, "DURACIÓN", &time_text(l.duration_us));
-                if let Some(m) = &meta {
-                    detail_row(ui, "TAMAÑO", &library::size_text(m.len()));
-                }
-                detail_row(
-                    ui,
-                    "RESOLUCIÓN",
-                    &format!("{}×{}", l.clip.width, l.clip.height),
-                );
-                detail_row(
-                    ui,
-                    "PISTAS DE AUDIO",
-                    &if l.names.is_empty() {
-                        "Ninguna".to_string()
-                    } else {
-                        l.names.join(", ")
-                    },
-                );
-                if let Some(e) = &self.error {
-                    ui.colored_label(DANGER, e);
-                }
-
-              });
-            });
-
-        let mut toggle_play = false;
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::same(14)),
-            )
-            .show(ctx, |ui| {
-                ui.set_opacity(fade);
-                if let Some(t) = &l.texture {
-                    let avail = ui.available_size();
-                    let ratio = l.clip.width as f32 / l.clip.height.max(1) as f32;
-                    let mut size = egui::vec2(avail.x, avail.x / ratio);
-                    if size.y > avail.y {
-                        size = egui::vec2(avail.y * ratio, avail.y);
-                    }
-                    ui.centered_and_justified(|ui| {
-                        let resp = ui.add(
-                            egui::Image::new((t.id(), size))
-                                .corner_radius(10.0)
-                                .sense(egui::Sense::click()),
-                        );
-                        toggle_play = resp.clicked();
-                    });
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new("Cargando vídeo…").color(MUTED));
-                    });
-                }
-            });
         if toggle_play {
             let p = !l.playing;
             l.set_playing(p);
         }
+        if ctx.memory(|m| m.focused().is_none()) && self.pending_delete.is_empty() && !self.export_open {
+            let key = |k| ctx.input(|i| i.key_pressed(k));
+            if key(egui::Key::F) {
+                action = DetailAction::Fullscreen;
+            } else if key(egui::Key::C) {
+                action = DetailAction::Still;
+            } else if key(egui::Key::PageDown) && next.is_some() {
+                action = DetailAction::Go(next);
+            } else if key(egui::Key::PageUp) && previous.is_some() {
+                action = DetailAction::Go(previous);
+            } else if key(egui::Key::Delete) {
+                action = DetailAction::Delete;
+            }
+        }
 
         match action {
-            DetailAction::None => {}
+            DetailAction::None | DetailAction::Go(None) => {}
+            DetailAction::Back => self.back(),
+            DetailAction::Go(Some(p)) => self.open(&p, ctx),
+            DetailAction::Fullscreen => self.set_fullscreen(ctx, !fullscreen),
+            DetailAction::Still => self.capture_still(ctx),
+            DetailAction::Delete => self.pending_delete = vec![path],
+            DetailAction::DeleteNow => self.delete_current(),
+            DetailAction::Reveal => library_ui::reveal(&path),
             DetailAction::Favorite => self.lib.toggle_favorite(&path),
             DetailAction::Export => self.export_open = true,
             DetailAction::FalsePositive | DetailAction::Correct => {
@@ -1972,13 +1328,7 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            DetailAction::Reveal => {
-                let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", path.display()))
-                    .spawn();
-            }
             DetailAction::Rename => self.rename_current(ctx),
-            DetailAction::Delete => self.delete_current(),
         }
     }
 
@@ -2002,136 +1352,66 @@ impl App {
         if !self.export_open {
             return;
         }
-        let mut open = true;
+        let mut close = false;
         let finished = self.export.result.lock().ok().and_then(|r| r.clone());
         if finished.is_some() {
             self.export.running = false;
         }
-        egui::Window::new("Exportar copia").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label("Guarda un clip nuevo con el recorte y los volúmenes, silencios y solos de ahora. El vídeo no se recodifica y el original no se toca.");
+        let modal = egui::Modal::new("exportar".into()).frame(library_ui::dialog_frame()).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(bold("Exportar copia", 19.0).color(Color32::WHITE));
+            ui.label(RichText::new("Un clip nuevo con el recorte, los volúmenes, los silencios y los solos de ahora. El original no se toca y el vídeo no pierde calidad.").color(MUTED));
+            ui.add_space(8.0);
             if let (Some(l), Some((start, end))) = (&self.loaded, self.export.trim) {
                 let (_, origin) = export::cut_range(&l.clip.video, (start * 1e6) as u64, (end * 1e6) as u64);
                 let real = origin as f32 / 1e6;
-                ui.label(RichText::new(format!("Recorte: de {real:.1} s a {end:.1} s ({:.1} s).", end - real)).strong());
+                ui.label(bold(format!("Recorte: de {real:.1} s a {end:.1} s ({:.1} s)", end - real), 14.0).color(STAR));
                 ui.label(RichText::new("El inicio retrocede al segundo completo anterior para no recodificar.").color(MUTED).small());
             } else {
-                ui.label(RichText::new("Se exporta el clip entero. Para recortar, arrastra los topes amarillos de la línea de tiempo.").color(MUTED).small());
+                ui.label(RichText::new("Se exporta entero. Para recortar, arrastra los topes amarillos de la línea de tiempo.").color(MUTED).small());
             }
-            ui.add_space(6.0);
-            if self.export.running {
-                ui.add(egui::ProgressBar::new(self.export.progress.load(Relaxed) as f32 / 100.0).show_percentage());
-                ctx.request_repaint();
-            } else if action_button(ui, ic::EXPORT, "Elegir destino y exportar", 260.0, Kind::Primary).clicked() {
-                if let Ok(mut r) = self.export.result.lock() {
-                    *r = None;
-                }
-                self.start_export();
-            }
-            match finished {
+            ui.add_space(12.0);
+            match &finished {
                 Some(Ok(p)) => {
-                    ui.colored_label(GOOD, format!("Exportado: {}", p.display()));
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(bold(format!("Exportado: {name}"), 14.0).color(GOOD));
+                    ui.add_space(6.0);
                 }
                 Some(Err(e)) => {
                     ui.colored_label(DANGER, e);
+                    ui.add_space(6.0);
                 }
                 None => {}
             }
-        });
-        self.export_open = open;
-    }
-}
-
-/// Icono grande y gris para los estados vacíos.
-fn paint_icon_label(ui: &mut egui::Ui, glyph: &str) {
-    ui.label(icon(glyph, 44.0, MUTED.gamma_multiply(0.6)));
-    ui.add_space(6.0);
-}
-
-/// Estado vacío: tres pasos con ilustración, en vez de una pantalla en blanco.
-fn onboarding(ui: &mut egui::Ui, status: &Status) {
-    ui.add_space(ui.available_height() * 0.12);
-    ui.vertical_centered(|ui| {
-        ui.label(
-            RichText::new("Todavía no hay clips")
-                .size(26.0)
-                .strong()
-                .color(Color32::WHITE),
-        );
-        ui.label(
-            RichText::new(
-                "Poro graba en segundo plano y guarda los últimos segundos cuando se lo pides",
-            )
-            .size(14.0)
-            .color(MUTED),
-        );
-        ui.add_space(26.0);
-        let voice = status
-            .voice
-            .as_ref()
-            .map_or_else(String::new, |p| format!(" o di «{p}»"));
-        let steps = [
-            (
-                ic::GAME,
-                "Abre un juego",
-                "Poro lo detecta solo y empieza a recordar los últimos segundos.".to_string(),
-            ),
-            (
-                ic::KEYBOARD,
-                "Guarda el clip",
-                format!(
-                    "Pulsa {}{voice} y se guardan los últimos {} s.",
-                    status.hotkey, status.clip_seconds
-                ),
-            ),
-            (
-                ic::LIBRARY,
-                "Míralo aquí",
-                "Aparece en la biblioteca, agrupado por juego, listo para editar.".to_string(),
-            ),
-        ];
-        let gap = 18.0;
-        let w = ((ui.available_width() - 20.0 - 2.0 * gap) / 3.0).clamp(240.0, 440.0);
-        ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - 3.0 * w - 2.0 * gap) / 2.0).max(0.0));
-            ui.spacing_mut().item_spacing.x = gap;
-            for (glyph, title, text) in steps {
-                egui::Frame::new()
-                    .fill(CARD)
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_width(w - 28.0);
-                            let (art, _) = ui.allocate_exact_size(
-                                egui::vec2(w - 28.0, 150.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter()
-                                .rect_filled(art, 10.0, Color32::from_rgb(14, 20, 29));
-                            paint_icon(
-                                ui.painter(),
-                                art.center(),
-                                glyph,
-                                72.0,
-                                Color32::from_rgb(96, 128, 160),
-                            );
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(title)
-                                    .size(17.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                            ui.add_sized(
-                                [w - 28.0, 44.0],
-                                egui::Label::new(RichText::new(text).size(13.5).color(MUTED))
-                                    .wrap(),
-                            );
-                        });
-                    });
+            if self.export.running {
+                ui.add(egui::ProgressBar::new(self.export.progress.load(Relaxed) as f32 / 100.0).show_percentage());
+                ctx.request_repaint();
+                return;
             }
+            ui.horizontal(|ui| {
+                if let Some(Ok(p)) = &finished {
+                    if action_button(ui, ic::FOLDER, "Mostrar en la carpeta", 230.0, Kind::Primary).clicked() {
+                        library_ui::reveal(p);
+                        close = true;
+                    }
+                } else if action_button(ui, ic::EXPORT, "Elegir dónde y exportar", 230.0, Kind::Primary).clicked() {
+                    if let Ok(mut r) = self.export.result.lock() {
+                        *r = None;
+                    }
+                    self.start_export();
+                }
+                if action_button(ui, "", "Cerrar", 100.0, Kind::Normal).clicked() {
+                    close = true;
+                }
+            });
         });
-    });
+        if (close || modal.should_close()) && !self.export.running {
+            self.export_open = false;
+            if let Ok(mut r) = self.export.result.lock() {
+                *r = None;
+            }
+        }
+    }
 }
 
 impl eframe::App for App {
@@ -2150,6 +1430,7 @@ impl eframe::App for App {
         }
         self.take_open_request(ctx);
         self.lib.poll(ctx);
+        self.covers.poll(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
 
         let typing = ctx.memory(|m| m.focused().is_some());
@@ -2204,6 +1485,18 @@ impl eframe::App for App {
                 if ctx.input(|i| i.key_pressed(egui::Key::O)) {
                     set_trim(&mut self.export.trim, total, None, Some(now));
                 }
+                let frame = l.duration_us / l.clip.video.len().max(1) as u64;
+                for (key, forward) in [(egui::Key::Period, true), (egui::Key::Comma, false)] {
+                    if ctx.input(|i| i.key_pressed(key)) {
+                        l.set_playing(false);
+                        let at = l.shared.position_us();
+                        l.seek(if forward { at + frame } else { at.saturating_sub(frame) });
+                    }
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                    let all = l.mute.iter().all(|m| *m);
+                    l.mute.fill(!all);
+                }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                     let t = l.shared.position_us() + 5_000_000;
                     l.seek(t);
@@ -2214,8 +1507,25 @@ impl eframe::App for App {
                 }
             }
         }
-        if self.page == Page::Detail && !typing && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.back();
+        let dialog = self.export_open || !self.pending_delete.is_empty();
+        if self.page == Page::Detail && !typing && !dialog && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.fullscreen {
+                self.set_fullscreen(ctx, false);
+            } else {
+                self.back();
+            }
+        }
+        // El resultado de «Para Discord» se cuenta en un aviso.
+        let finished = self.discord.lock().ok().and_then(|mut st| match std::mem::replace(&mut *st, DiscordState::Idle) {
+            DiscordState::Done(m) => Some((m, false)),
+            DiscordState::Failed(m) => Some((m, true)),
+            other => {
+                *st = other;
+                None
+            }
+        });
+        if let Some((m, error)) = finished {
+            self.toast(&m, error);
         }
 
         // Fundido de entrada cada vez que cambia la vista (página o juego filtrado).
@@ -2231,22 +1541,27 @@ impl eframe::App for App {
         }
 
         self.poll_retrain(ctx);
-        self.top_bar(ctx);
-        self.update_banner(ctx);
-        self.rail(ctx);
+        if !self.fullscreen {
+            self.sidebar(ctx);
+            self.update_banner(ctx);
+        }
         match self.page {
             Page::Detail => self.detail_page(ctx),
-            _ => {
-                self.library_panel(ctx);
-                self.library_page(ctx);
+            Page::Voice => {
+                let fade = self.fade;
+                self.voice_page().show(ctx, fade);
             }
+            _ => self.library_page(ctx),
         }
+        self.poll_still(ctx);
         self.export_window(ctx);
-        if self.voice_modal.as_mut().is_some_and(|m| !m.show(ctx)) {
-            self.voice_modal = None;
-        }
+        self.delete_dialog(ctx);
+        self.show_toast(ctx);
     }
 }
+
+/// Argumento con el que los ajustes abren el hub en la página «Tu voz».
+const VOICE_ARG: &str = "--voz";
 
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -2301,7 +1616,9 @@ fn main() -> eframe::Result {
     if start_tray && !tray_running() {
         let _ = std::process::Command::new(dir.join("poro.exe")).spawn();
     }
-    if hand_over_to_running_hub(&dir, arg.as_deref()) {
+    let voice = args.iter().any(|a| a == VOICE_ARG);
+    let request = if voice { Some(PathBuf::from(VOICE_ARG)) } else { arg.clone() };
+    if hand_over_to_running_hub(&dir, request.as_deref()) {
         return Ok(());
     }
     let options = eframe::NativeOptions {
@@ -2324,7 +1641,12 @@ fn main() -> eframe::Result {
             lib.rescan();
             let update_state = Arc::new(Mutex::new(UpdateState::None));
             spawn_update_check(update_state.clone(), cc.egui_ctx.clone());
+            let layout = library_ui::View::load(&dir);
             let mut app = App {
+                covers: {
+                    let ctx = cc.egui_ctx.clone();
+                    covers::Covers::new(&dir, move || ctx.request_repaint())
+                },
                 exe_dir: dir,
                 lib,
                 page: Page::Library,
@@ -2341,7 +1663,6 @@ fn main() -> eframe::Result {
                     result: Arc::new(Mutex::new(None)),
                     running: false,
                 },
-                confirm_delete: false,
                 rename_buf: String::new(),
                 last_scan: std::time::Instant::now(),
                 last_status: std::time::Instant::now(),
@@ -2351,11 +1672,20 @@ fn main() -> eframe::Result {
                     disk_free: None,
                     hotkey: "F9".into(),
                     voice: None,
+                    doubts: 0,
                 },
                 settings_child: None,
                 logo: logo_texture(&cc.egui_ctx),
                 update: update_state,
-                voice_modal: None,
+                voice: None,
+                peek: theme::peek_texture(&cc.egui_ctx),
+                hero: theme::hero_texture(&cc.egui_ctx),
+                layout,
+                selection: std::collections::HashSet::new(),
+                pending_delete: Vec::new(),
+                toast: None,
+                fullscreen: false,
+                still: None,
                 discord: Arc::new(Mutex::new(DiscordState::Idle)),
                 fp_message: None,
                 fp_ask_delete: false,
@@ -2365,6 +1695,9 @@ fn main() -> eframe::Result {
                 fade: 1.0,
             };
             app.refresh_status();
+            if voice {
+                app.go_to(Page::Voice);
+            }
             if let Some(p) = arg.filter(|p| p.exists()) {
                 app.open(&p, &cc.egui_ctx);
             }

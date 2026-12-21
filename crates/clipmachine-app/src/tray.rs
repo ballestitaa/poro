@@ -437,6 +437,9 @@ impl App {
     fn clip_saved(&self, text: &str) {
         tracing::info!("{text}");
         self.enforce_retention(self.last_clip.as_ref().map(|(p, _)| p.clone()));
+        if self.config.giant_poro {
+            popup::giant_poro();
+        }
         if self.config.popup {
             let (clip, game) = self.last_clip.clone().map_or((None, String::new()), |(p, g)| (Some(p), g));
             let subtitle = format!("Últimos {} s · {game}", self.config.clip_seconds);
@@ -724,6 +727,9 @@ mod popup_tests {
             file.extend_from_slice(&[0; 16]);
             file.extend_from_slice(&card.bgra);
             std::fs::write(std::env::var("CLIPMACHINE_POPUP_BMP").unwrap(), file).unwrap();
+
+            // La broma, en su propio hilo: tiene que terminar sola y poder quedar fuera de la captura.
+            assert!(popup::run_giant().expect("poro gigante"), "no se pudo excluir de la captura");
 
             popup::show(HWND::default(), "Clip guardado", "Últimos 30 s · Rust", None);
             popup::chime();

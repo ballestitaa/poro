@@ -256,6 +256,25 @@ pub fn thumbnail(path: &Path, max_width: usize) -> Result<(Frame, u64), String> 
     Err("sin fotogramas".into())
 }
 
+/// Fotograma a tamaño completo en el instante `us`.
+pub fn still(path: &Path, us: u64) -> Result<Frame, String> {
+    let r = open(path)?;
+    // Con el clip acabado la posición cae después del último fotograma y no se leería ninguno.
+    let us = us.min(r.duration_us().saturating_sub(100_000));
+    r.seek(us)?;
+    let mut last = None;
+    // Desde el fotograma clave anterior hasta el pedido; al final del clip vale el último.
+    for _ in 0..1200 {
+        let Some((ts, sample)) = r.next()? else { break };
+        let reached = ts + 25_000 >= us;
+        last = Some(sample);
+        if reached {
+            break;
+        }
+    }
+    r.convert(&last.ok_or("sin fotogramas")?, usize::MAX)
+}
+
 fn run(
     path: &Path,
     clock: &Shared,
@@ -343,6 +362,22 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Con un clip real (CLIPMACHINE_TEST_CLIP): captura de un fotograma, también al final.
+    #[test]
+    #[ignore]
+    fn real_clip_still() {
+        let path = std::env::var("CLIPMACHINE_TEST_CLIP").unwrap();
+        init_thread().unwrap();
+        // A mitad del clip y más allá del final (vale el último fotograma).
+        for us in [3_300_000, 3_600_000_000] {
+            let f = still(Path::new(&path), us).unwrap();
+            assert_eq!(f.rgba.len(), f.width * f.height * 4);
+            if let Some(out) = std::env::var_os("CLIPMACHINE_PNG") {
+                crate::library::write_png(Path::new(&out), f.width, f.height, &f.rgba).unwrap();
+            }
+        }
+    }
 
     /// Con un clip real (CLIPMACHINE_TEST_CLIP): velocidad de decodificación y salto.
     #[test]

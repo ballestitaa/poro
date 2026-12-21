@@ -1,5 +1,5 @@
-//! Ventana «Entrenar frase de voz»: una biblioteca de frases, cada una con sus 8 tomas, que se
-//! pueden escuchar y regrabar una a una. Solo una frase está activa a la vez: al activarla se
+//! Página «Tu voz»: practicar la frase activa, revisar las dudas del detector y una biblioteca
+//! de frases, cada una con sus 8 tomas, que se pueden escuchar y regrabar una a una. Solo una frase está activa a la vez: al activarla se
 //! copia su modelo a `custom_wakeword.bin` junto a `config.toml`, y la bandeja (que vigila ese
 //! archivo) reinicia sola el hilo de voz.
 //!
@@ -14,7 +14,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Color32, RichText, Stroke};
 
 use clipmachine_core::TrackKind;
 use clipmachine_voice::custom::{self, Report};
@@ -23,7 +23,9 @@ use clipmachine_voice::Paths;
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_PURGE};
 
-use crate::theme::{action_button, ic, Kind, DANGER, GOOD, MUTED};
+use crate::theme::{
+    action_button, anim, bold, ic, icon_button, paint_icon, panel_card, pill, Kind, ACCENT, BG, DANGER, FIELD, GOOD, MUTED, ON_ACCENT, SELECTED, STAR, TEXT,
+};
 
 const TAKES: usize = 8;
 const RATE: usize = 16_000;
@@ -267,6 +269,7 @@ enum Act {
     Activate(String),
     Edit(String),
     AskDelete(String),
+    CancelDelete,
     Delete(String),
     New,
     UseDefault,
@@ -284,7 +287,7 @@ enum Act {
     DeletePractice(PathBuf),
 }
 
-pub struct Modal {
+pub struct VoicePage {
     paths: Paths,
     device: Option<String>,
     mic: Option<Result<Mic, String>>,
@@ -301,15 +304,18 @@ pub struct Modal {
     /// Puntuación que el modelo daba a cada práctica al grabarla (solo mientras dura la ventana).
     scores: HashMap<PathBuf, f32>,
     scoring: Option<mpsc::Receiver<(PathBuf, Result<f32, String>)>>,
+    /// Hasta cuándo suena una grabación por los altavoces.
+    quiet_until: std::time::Instant,
+    was_quiet: bool,
 }
 
-impl Modal {
+impl VoicePage {
     pub fn new(config: Option<&clipmachine_core::Config>) -> Self {
         let device = config.and_then(|c| c.tracks.iter().find(|t| t.kind == TrackKind::Microphone)).and_then(|t| t.device.clone());
         let paths = Paths::beside_exe();
         let phrases = list_phrases(&paths.data_dir);
         let doubts = custom::list_doubts(&paths);
-        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None, scores: HashMap::new(), scoring: None }
+        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None, scores: HashMap::new(), scoring: None, quiet_until: std::time::Instant::now(), was_quiet: false }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -507,6 +513,7 @@ impl Modal {
             Act::PlayDoubt(i) => {
                 if let Some(d) = self.doubts.get(i) {
                     play(&d.path);
+                    self.quiet_until = std::time::Instant::now() + Duration::from_secs(4);
                 }
             }
             Act::LabelDoubt(i, said) => {
@@ -552,6 +559,7 @@ impl Modal {
                 });
             }
             Act::Edit(name) => self.open_editor(name, true),
+            Act::CancelDelete => self.confirm_delete = None,
             Act::AskDelete(name) => self.confirm_delete = Some(name),
             Act::Delete(name) => {
                 self.confirm_delete = None;
@@ -591,199 +599,330 @@ impl Modal {
         }
     }
 
+    /// Va directo a practicar la frase activa; sin frase propia, explica qué hace falta.
+    pub fn start_practice(&mut self) {
+        match active_phrase(&self.paths.data_dir) {
+            Some(name) => self.apply(Act::Practice(name)),
+            None => self.message = Some(("Para practicar necesitas tu propia frase: créala aquí abajo con 8 tomas.".into(), false)),
+        }
+    }
+
+    /// Prácticas grabadas después del último entrenamiento: todavía no cuentan.
+    fn unlearned(&self, name: &str) -> usize {
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let trained = modified(&self.dir(name).join("model.bin"));
+        custom::practice_files(&self.dir(name)).iter().filter(|f| modified(f) > trained).count()
+    }
+
     fn home(&mut self, ui: &mut egui::Ui) -> Option<Act> {
         let mut act = None;
         let active = active_phrase(&self.paths.data_dir);
-        let current = active.as_deref().map_or_else(|| "«poro clipea eso»".to_string(), |n| format!("tu frase «{n}»"));
-        ui.label("Crea tus propias frases para guardar un clip: grabas 8 tomas, las escuchas y puedes cambiar las que no te gusten. Solo una frase está activa a la vez.");
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Ahora mismo Poro escucha: {current}.")).color(MUTED).small());
-        ui.add_space(10.0);
-        if self.phrases.is_empty() {
-            ui.label(RichText::new("Todavía no has creado ninguna frase.").color(MUTED));
-        }
-        for name in &self.phrases {
-            let is_active = active.as_deref() == Some(name.as_str());
-            let ready = self.dir(name).join("model.bin").exists();
-            ui.horizontal(|ui| {
-                let label = if is_active { format!("● {name}") } else { name.clone() };
-                ui.label(RichText::new(label).strong().color(if is_active { GOOD } else { egui::Color32::WHITE }));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.confirm_delete.as_deref() == Some(name.as_str()) {
-                        if ui.button("Sí, borrar").clicked() {
-                            act = Some(Act::Delete(name.clone()));
+        ui.horizontal(|ui| {
+            ui.label(bold("Tu voz", 24.0).color(Color32::WHITE));
+            let current = active.as_deref().map_or_else(|| "Escuchando «poro clipea eso»".to_string(), |n| format!("Escuchando «{n}»"));
+            pill(ui, &current, ACCENT, FIELD);
+        });
+        ui.label(RichText::new("Di tu frase y Poro guarda el clip. Todo se entrena y se queda en tu PC.").color(MUTED));
+        ui.add_space(12.0);
+
+        panel_card(ui, |ui| match &active {
+            Some(name) => {
+                let count = custom::practice_files(&self.dir(name)).len();
+                let pending = self.unlearned(name);
+                let busy = self.retrain.is_some();
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 32.0, SELECTED);
+                    paint_icon(ui.painter(), dot.center(), ic::MIC, 28.0, ACCENT);
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(bold("Enséñale más veces tu frase", 18.0).color(Color32::WHITE));
+                        ui.label(RichText::new("Graba tantas voces correctas como quieras, cuando quieras. Cuanto más variadas, mejor te entiende.").color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(ui, ic::MIC, "Practicar", 140.0, Kind::Primary).clicked() {
+                            act = Some(Act::Practice(name.clone()));
                         }
-                    } else if ui.button("Borrar").clicked() {
-                        act = Some(Act::AskDelete(name.clone()));
+                    });
+                });
+                ui.add_space(8.0);
+                bar(ui, count as f32 / custom::PRACTICE_MAX as f32, ACCENT);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{count} de {} prácticas guardadas", custom::PRACTICE_MAX)).size(12.5).color(MUTED));
+                    if busy {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.label(RichText::new("Aprendiendo…").size(12.5).color(ACCENT));
+                    } else if pending > 0 {
+                        ui.label(RichText::new(format!("· {pending} sin aprender todavía")).size(12.5).color(STAR));
+                        if ui.button("Aprender ahora").clicked() {
+                            act = Some(Act::Retrain);
+                        }
                     }
-                    if is_active && ui.button("Practicar").on_hover_text("Graba más veces tu frase para que te reconozca mejor").clicked() {
-                        act = Some(Act::Practice(name.clone()));
-                    }
-                    if ui.button("Editar").clicked() {
-                        act = Some(Act::Edit(name.clone()));
-                    }
-                    if !is_active
-                        && ui.add_enabled(ready, egui::Button::new("Activar")).on_disabled_hover_text("Faltan tomas: edítala y guárdala").clicked()
-                    {
-                        act = Some(Act::Activate(name.clone()));
+                });
+            }
+            None => {
+                ui.label(bold("Haz que te reconozca a ti", 18.0).color(Color32::WHITE));
+                ui.label(RichText::new("Ahora usa la frase de fábrica, que no aprende de tu voz. Crea la tuya con 8 tomas y podrás practicarla cuando quieras.").color(MUTED));
+                ui.add_space(8.0);
+                if action_button(ui, ic::MIC, "Crear mi frase", 180.0, Kind::Primary).clicked() {
+                    act = Some(Act::New);
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        panel_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(bold("Tus frases", 17.0).color(Color32::WHITE));
+                    ui.label(RichText::new("Solo una está activa a la vez y cada una aprende por separado.").color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if action_button(ui, ic::ADD, "Nueva frase", 140.0, Kind::Normal).clicked() {
+                        act = Some(Act::New);
                     }
                 });
             });
-        }
+            ui.add_space(8.0);
+            for name in &self.phrases {
+                let is_active = active.as_deref() == Some(name.as_str());
+                let ready = self.dir(name).join("model.bin").exists();
+                list_row(ui, |ui| {
+                    ui.label(bold(name, 14.5));
+                    if is_active {
+                        pill(ui, "Activa", ON_ACCENT, GOOD);
+                    } else if !ready {
+                        pill(ui, "Sin terminar", STAR, SELECTED);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.confirm_delete.as_deref() == Some(name.as_str()) {
+                            if action_button(ui, "", "No", 50.0, Kind::Normal).clicked() {
+                                act = Some(Act::CancelDelete);
+                            }
+                            if action_button(ui, ic::DELETE, "Sí, borrar", 120.0, Kind::Danger).clicked() {
+                                act = Some(Act::Delete(name.clone()));
+                            }
+                            return;
+                        }
+                        if icon_button(ui, ic::DELETE, DANGER, "Borrar la frase y todo lo que ha aprendido").clicked() {
+                            act = Some(Act::AskDelete(name.clone()));
+                        }
+                        if icon_button(ui, ic::EDIT, TEXT, "Cambiar sus 8 tomas").clicked() {
+                            act = Some(Act::Edit(name.clone()));
+                        }
+                        if is_active {
+                            if icon_button(ui, ic::MIC, ACCENT, "Practicar").clicked() {
+                                act = Some(Act::Practice(name.clone()));
+                            }
+                        } else if ready && action_button(ui, "", "Activar", 90.0, Kind::Normal).clicked() {
+                            act = Some(Act::Activate(name.clone()));
+                        }
+                    });
+                });
+            }
+            list_row(ui, |ui| {
+                ui.label(bold("poro clipea eso", 14.5));
+                ui.label(RichText::new("de fábrica").color(MUTED));
+                if active.is_none() {
+                    pill(ui, "Activa", ON_ACCENT, GOOD);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if active.is_some() && action_button(ui, "", "Activar", 90.0, Kind::Normal).clicked() {
+                        act = Some(Act::UseDefault);
+                    }
+                });
+            });
+        });
         if active.is_some() {
-            self.doubts_ui(ui, &mut act);
-        }
-        ui.add_space(10.0);
-        if action_button(ui, ic::MIC, "Nueva frase", 200.0, Kind::Primary).clicked() {
-            act = Some(Act::New);
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(6.0);
-        if ui.add_enabled(active.is_some(), egui::Button::new("Volver a «poro clipea eso»")).clicked() {
-            act = Some(Act::UseDefault);
+            ui.add_space(14.0);
+            panel_card(ui, |ui| self.doubts_ui(ui, &mut act));
         }
         act
     }
 
     /// Lista de dudas guardadas: se escuchan y se responde si dijiste la frase o no.
     fn doubts_ui(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
-        ui.add_space(10.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.label(RichText::new("Dudas del detector").strong());
-        ui.label(
-            RichText::new("Momentos en que Poro dudó sin guardar clip. Escúchalos y di si dijiste tu frase: así aprende de tu voz en partida.")
-                .color(MUTED)
-                .small(),
-        );
         let busy = self.retrain.is_some() || !matches!(self.rec, Rec::Idle);
         let reviewed = self.doubts.iter().filter(|d| d.said.is_some()).count();
+        ui.horizontal(|ui| {
+            ui.label(bold("¿La dijiste?", 17.0).color(Color32::WHITE));
+            if !self.doubts.is_empty() {
+                pill(ui, &self.doubts.len().to_string(), ON_ACCENT, ACCENT);
+            }
+        });
+        ui.label(RichText::new("Momentos en que Poro dudó y no guardó clip. Escúchalos y responde: así aprende de tu voz en partida.").color(MUTED));
+        ui.add_space(8.0);
         if self.doubts.is_empty() {
-            ui.label(RichText::new("No hay dudas guardadas.").color(MUTED));
+            ui.label(RichText::new("No hay dudas pendientes. Aparecerán aquí cuando casi te oiga.").color(MUTED));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         for (i, d) in self.doubts.iter().enumerate() {
-            ui.horizontal(|ui| {
-                let ago = now.saturating_sub(d.when);
-                let when = if ago < 90 {
-                    "hace unos segundos".to_string()
-                } else if ago < 3600 {
-                    format!("hace {} min", ago / 60)
-                } else if ago < 86_400 {
-                    format!("hace {} h", ago / 3600)
-                } else {
-                    format!("hace {} días", ago / 86_400)
-                };
-                ui.label(when);
+            list_row(ui, |ui| {
+                if icon_button(ui, ic::PLAY, ACCENT, "Escuchar").clicked() {
+                    *act = Some(Act::PlayDoubt(i));
+                }
+                ui.label(crate::library::ago_text(std::time::SystemTime::now() - Duration::from_secs(now.saturating_sub(d.when))));
                 match d.said {
-                    Some(true) => ui.label(RichText::new("→ sí la dije").color(GOOD)),
-                    Some(false) => ui.label(RichText::new("→ no la dije").color(MUTED)),
-                    None => ui.label(""),
-                };
+                    Some(true) => {
+                        pill(ui, "Sí la dije", ON_ACCENT, GOOD);
+                    }
+                    Some(false) => {
+                        pill(ui, "No la dije", TEXT, SELECTED);
+                    }
+                    None => {}
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Descartar")).clicked() {
+                    if busy {
+                        ui.disable();
+                    }
+                    if icon_button(ui, ic::CLOSE, MUTED, "Descartar sin aprender").clicked() {
                         *act = Some(Act::DiscardDoubt(i));
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("No la dije")).clicked() {
+                    if d.said != Some(false) && action_button(ui, "", "No la dije", 100.0, Kind::Normal).clicked() {
                         *act = Some(Act::LabelDoubt(i, false));
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Sí la dije")).clicked() {
+                    if d.said != Some(true) && action_button(ui, "", "Sí la dije", 100.0, Kind::Normal).clicked() {
                         *act = Some(Act::LabelDoubt(i, true));
-                    }
-                    if ui.button("▶").clicked() {
-                        *act = Some(Act::PlayDoubt(i));
                     }
                 });
             });
         }
-        ui.add_space(6.0);
-        if self.retrain.is_some() {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                ui.label("Reentrenando…");
-            });
-        } else if ui
-            .add_enabled(!busy, egui::Button::new("Reentrenar con lo aprendido"))
-            .on_hover_text("Suma tus respuestas, los clips marcados y tus tomas, y solo cambia la frase si sigue reconociéndote")
-            .clicked()
-        {
-            *act = Some(Act::Retrain);
+        if reviewed > 0 && !busy {
+            ui.add_space(6.0);
+            let text = if reviewed == 1 { "Aprender de 1 respuesta".to_string() } else { format!("Aprender de {reviewed} respuestas") };
+            if action_button(ui, ic::CHECK, &text, 230.0, Kind::Primary).clicked() {
+                *act = Some(Act::Retrain);
+            }
         }
-        if reviewed > 0 {
-            ui.label(RichText::new(format!("{reviewed} respuestas listas para usar al reentrenar.")).color(MUTED).small());
+    }
+
+    /// Cuánto va de la grabación en curso (0..1).
+    fn progress(&self) -> f32 {
+        let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
+        (got.saturating_sub(PREROLL) as f32 / SPEAK as f32).min(1.0)
+    }
+
+    /// Botón redondo grande de grabar: el halo sigue el nivel del micrófono y el anillo, el tiempo.
+    fn mic_button(&self, ui: &mut egui::Ui, enabled: bool) -> bool {
+        let recording = matches!(self.rec, Rec::Recording(_) | Rec::Practicing);
+        let level = self.mic.as_ref().and_then(|m| m.as_ref().ok()).map_or(0.0, |m| (m.level() / 6000.0).sqrt().min(1.0));
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(190.0, 176.0), egui::Sense::click());
+        let hover = anim(ui.ctx(), (resp.id, "hover"), resp.hovered() && enabled, 0.15);
+        let halo = ui.ctx().animate_value_with_time(resp.id.with("nivel"), level, 0.08);
+        let (c, p) = (rect.center(), ui.painter());
+        let base = if recording { DANGER } else { ACCENT };
+        p.circle_filled(c, 54.0 + 32.0 * halo, base.gamma_multiply(0.12));
+        p.circle_filled(c, 54.0 + 16.0 * halo, base.gamma_multiply(0.18));
+        p.circle_filled(c, 50.0 + 3.0 * hover, if enabled || recording { base } else { FIELD });
+        paint_icon(p, c, ic::MIC, 40.0, if enabled || recording { ON_ACCENT } else { MUTED });
+        if recording {
+            let n = (self.progress() * 72.0) as usize;
+            let points = (0..=n)
+                .map(|i| {
+                    let a = i as f32 / 72.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                    c + egui::vec2(a.cos(), a.sin()) * 60.0
+                })
+                .collect();
+            p.add(egui::Shape::line(points, Stroke::new(4.0_f32, Color32::WHITE)));
         }
+        let space = ui.input(|i| i.key_pressed(egui::Key::Space)) && ui.memory(|m| m.focused().is_none());
+        enabled && (resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() || space)
+    }
+
+    fn back_title(ui: &mut egui::Ui, title: &str, busy: bool) -> bool {
+        let mut back = false;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| back = icon_button(ui, ic::BACK, TEXT, "Volver").clicked());
+            ui.label(bold(title, 24.0).color(Color32::WHITE));
+        });
+        back
     }
 
     fn practice(&self, ui: &mut egui::Ui, name: &str) -> Option<Act> {
         let mut act = None;
         let files = custom::practice_files(&self.dir(name));
+        let recording = matches!(self.rec, Rec::Practicing);
         let busy = !matches!(self.rec, Rec::Idle) || self.retrain.is_some() || self.scoring.is_some();
-        ui.label(RichText::new(format!("Practicar «{name}»")).strong());
-        ui.label(
-            RichText::new("Di tu frase como la dirías jugando: con el juego sonando, rápido, flojo, alto o lejos del micro. Repetirla siempre igual apenas suma.")
-                .color(MUTED)
-                .small(),
-        );
-        ui.add_space(8.0);
-        if let Some(Err(e)) = &self.mic {
-            ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
+        if Self::back_title(ui, &format!("Practicar «{name}»"), busy) {
+            act = Some(Act::Back);
         }
-        if matches!(self.rec, Rec::Practicing) {
-            ui.label(RichText::new("● Grabando… di tu frase ahora").color(DANGER).strong());
-            let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
-            ui.add(egui::ProgressBar::new((got.saturating_sub(PREROLL) as f32 / SPEAK as f32).min(1.0)).desired_width(340.0));
-        } else if self.scoring.is_some() {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new());
-                ui.label("Puntuando…");
+        ui.label(RichText::new("Dila como la dirías jugando: con el juego sonando, rápido, flojo, alto o lejos del micro. Repetirla siempre igual apenas suma.").color(MUTED));
+        ui.add_space(12.0);
+        panel_card(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                if let Some(Err(e)) = &self.mic {
+                    ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
+                }
+                let room = files.len() < custom::PRACTICE_MAX;
+                if self.mic_button(ui, !busy && room && matches!(self.mic, Some(Ok(_)))) {
+                    act = Some(Act::RecordPractice);
+                }
+                let last = files.last().and_then(|f| self.scores.get(f));
+                let (title, color) = if recording {
+                    ("Di tu frase ahora".to_string(), DANGER)
+                } else if self.scoring.is_some() {
+                    ("Escuchando lo que has dicho…".to_string(), ACCENT)
+                } else if !room {
+                    ("Has llegado al máximo: borra alguna para grabar más".to_string(), STAR)
+                } else if let Some(score) = last {
+                    if *score >= 0.65 {
+                        (format!("Te ha reconocido ({:.0} %)", score * 100.0), GOOD)
+                    } else {
+                        (format!("Esta le costaba ({:.0} %): justo las que más enseñan", score * 100.0), STAR)
+                    }
+                } else {
+                    ("Pulsa y di tu frase".to_string(), TEXT)
+                };
+                ui.label(bold(title, 18.0).color(color));
+                ui.label(RichText::new("También con la barra espaciadora. Cada una dura 2 segundos.").size(12.5).color(MUTED));
+                ui.add_space(6.0);
             });
-        } else if files.len() < custom::PRACTICE_MAX
-            && ui.add_enabled(!busy, egui::Button::new(RichText::new("Pulsa y di tu frase").strong()).min_size(egui::vec2(320.0, 30.0))).clicked()
-        {
-            act = Some(Act::RecordPractice);
-        }
-        if let Some(Ok(mic)) = &self.mic {
-            ui.add_space(4.0);
-            ui.add(egui::ProgressBar::new((mic.level() / 6000.0).sqrt().min(1.0)).desired_width(340.0).text("nivel del micrófono"));
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(RichText::new(format!("{} de {} grabadas. La puntuación es la que te daba antes de aprenderla (1,00 es perfecto).", files.len(), custom::PRACTICE_MAX)).color(MUTED).small());
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+        });
+        ui.add_space(14.0);
+        let pending = self.unlearned(name);
+        panel_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(bold(format!("{} de {} grabadas", files.len(), custom::PRACTICE_MAX), 17.0).color(Color32::WHITE));
+                    let text = if pending > 0 { format!("{pending} sin aprender todavía: pulsa «Aprender» cuando acabes.") } else { "Todo lo grabado ya está aprendido.".to_string() };
+                    ui.label(RichText::new(if files.is_empty() { "Aún no has grabado ninguna.".to_string() } else { text }).color(MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.retrain.is_some() {
+                        ui.label(RichText::new("Aprendiendo…").color(ACCENT));
+                        ui.add(egui::Spinner::new());
+                    } else if !files.is_empty() {
+                        if busy {
+                            ui.disable();
+                        }
+                        let kind = if pending > 0 { Kind::Primary } else { Kind::Normal };
+                        if action_button(ui, ic::CHECK, "Aprender", 130.0, kind).on_hover_text("Solo cambia tu frase si sigue reconociendo tus 8 tomas").clicked() {
+                            act = Some(Act::Retrain);
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
             // La más reciente, arriba.
             for (i, file) in files.iter().enumerate().rev() {
-                ui.horizontal(|ui| {
+                list_row(ui, |ui| {
+                    if busy {
+                        ui.disable();
+                    }
+                    if icon_button(ui, ic::PLAY, ACCENT, "Escuchar").clicked() {
+                        act = Some(Act::PlayPractice(file.clone()));
+                    }
                     ui.label(format!("Práctica {}", i + 1));
                     if let Some(score) = self.scores.get(file) {
-                        ui.label(RichText::new(format!("{score:.2}").replace('.', ",")).color(if *score >= 0.65 { GOOD } else { DANGER }));
+                        pill(ui, &format!("{:.0} %", score * 100.0), if *score >= 0.65 { GOOD } else { STAR }, SELECTED).on_hover_text("Lo que te reconocía antes de aprenderla");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(!busy, egui::Button::new("Borrar")).clicked() {
+                        if icon_button(ui, ic::DELETE, MUTED, "Borrar").clicked() {
                             act = Some(Act::DeletePractice(file.clone()));
-                        }
-                        if ui.add_enabled(!busy, egui::Button::new("▶ Escuchar")).clicked() {
-                            act = Some(Act::PlayPractice(file.clone()));
                         }
                     });
                 });
-            }
-        });
-        ui.separator();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Volver")).clicked() {
-                act = Some(Act::Back);
-            }
-            if self.retrain.is_some() {
-                ui.add(egui::Spinner::new());
-                ui.label("Aprendiendo…");
-            } else if ui
-                .add_enabled(!busy, egui::Button::new("Aprender"))
-                .on_hover_text("Reentrena tu frase con todo; solo la cambia si sigue reconociendo tus 8 tomas")
-                .clicked()
-            {
-                act = Some(Act::Retrain);
             }
         });
         act
@@ -791,124 +930,162 @@ impl Modal {
 
     fn editor(&mut self, ui: &mut egui::Ui) -> Option<Act> {
         let mut act = None;
-        let Screen::Editor(editor) = &mut self.screen else { return None };
-        let dir = phrases_root(&self.paths.data_dir).join(clean_name(&editor.name));
+        let Screen::Editor(editor) = &self.screen else { return None };
+        let (existed, mut name) = (editor.existed, editor.name.clone());
+        let dir = self.dir(&clean_name(&name));
         let busy = !matches!(self.rec, Rec::Idle);
         let have: Vec<bool> = (0..TAKES).map(|i| take_path(&dir, i).exists()).collect();
+        let done = have.iter().filter(|h| **h).count();
         let first_missing = have.iter().position(|h| !h);
-
-        ui.horizontal(|ui| {
-            ui.label("Nombre:");
-            // El nombre es la carpeta de la frase: no se cambia cuando ya tiene tomas.
-            ui.add_enabled(!editor.existed && !have.iter().any(|h| *h), egui::TextEdit::singleline(&mut editor.name).desired_width(240.0));
-        });
-        ui.label(RichText::new("Di siempre la misma frase, con tu tono normal. Cada toma dura 2 segundos.").color(MUTED).small());
-        ui.add_space(8.0);
-
-        if let Some(Err(e)) = &self.mic {
-            ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
+        if Self::back_title(ui, if existed { "Editar frase" } else { "Nueva frase" }, busy) {
+            act = Some(Act::Back);
         }
-        match &self.rec {
-            // Se graba en su propia pantalla (`Screen::Practice`).
-            Rec::Practicing => {}
-            Rec::Recording(i) => {
-                ui.label(RichText::new(format!("● Grabando la toma {}… di tu frase ahora", i + 1)).color(DANGER).strong());
-                let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
-                let progress = got.saturating_sub(PREROLL) as f32 / SPEAK as f32;
-                ui.add(egui::ProgressBar::new(progress.min(1.0)).desired_width(340.0));
-            }
-            Rec::Training(_) => {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new());
-                    ui.label("Entrenando…");
-                });
-            }
-            Rec::Idle => {
-                if let Some(i) = first_missing {
-                    let label = format!("Pulsa y di tu frase — {}/{TAKES}", i + 1);
-                    if action_button(ui, ic::MIC, &label, 320.0, Kind::Primary).clicked() {
-                        act = Some(Act::Record(i));
-                    }
-                }
-            }
-        }
-        if let Some(Ok(mic)) = &self.mic {
-            if !matches!(self.rec, Rec::Training(_)) {
-                ui.add_space(4.0);
-                ui.add(egui::ProgressBar::new((mic.level() / 6000.0).sqrt().min(1.0)).desired_width(340.0).text("nivel del micrófono"));
-            }
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        for (i, present) in have.iter().enumerate() {
+        ui.label(RichText::new("Di siempre la misma frase, con tu tono normal. Mejor si tiene 3 palabras o más y no la dirías por casualidad.").color(MUTED));
+        ui.add_space(12.0);
+        panel_card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("Toma {}", i + 1)).color(if *present { egui::Color32::WHITE } else { MUTED }));
+                ui.label(RichText::new("Nombre").color(MUTED));
+                // El nombre es la carpeta de la frase: no se cambia cuando ya tiene tomas.
+                ui.add_enabled(!existed && done == 0, egui::TextEdit::singleline(&mut name).desired_width(280.0).margin(egui::vec2(12.0, 8.0)));
+            });
+            ui.vertical_centered(|ui| {
+                if let Some(Err(e)) = &self.mic {
+                    ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
+                }
+                if self.mic_button(ui, !busy && first_missing.is_some() && matches!(self.mic, Some(Ok(_)))) {
+                    act = first_missing.map(Act::Record);
+                }
+                let (title, color) = match (&self.rec, first_missing) {
+                    (Rec::Recording(i), _) => (format!("Toma {}: di tu frase ahora", i + 1), DANGER),
+                    (Rec::Training(_), _) => ("Entrenando…".to_string(), ACCENT),
+                    (_, Some(i)) => (format!("Pulsa y di tu frase ({} de {TAKES})", i + 1), TEXT),
+                    (_, None) => ("Las 8 tomas están listas".to_string(), GOOD),
+                };
+                ui.label(bold(title, 18.0).color(color));
+                ui.add_space(4.0);
+            });
+            bar(ui, done as f32 / TAKES as f32, if done == TAKES { GOOD } else { ACCENT });
+        });
+        ui.add_space(14.0);
+        panel_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(bold("Tomas", 17.0).color(Color32::WHITE));
+                    ui.label(RichText::new("Escúchalas y regraba las que no suenen bien.").color(MUTED));
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if *present { "Regrabar" } else { "Grabar" };
-                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        act = Some(Act::Record(i));
+                    if done < TAKES || busy {
+                        ui.disable();
                     }
-                    if *present && ui.add_enabled(!busy, egui::Button::new("▶ Escuchar")).clicked() {
-                        act = Some(Act::Play(i));
+                    if action_button(ui, ic::CHECK, "Guardar y activar", 180.0, Kind::Primary).clicked() {
+                        act = Some(Act::Save);
                     }
                 });
             });
-        }
-        ui.separator();
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Volver")).clicked() {
-                act = Some(Act::Back);
-            }
-            let complete = have.iter().all(|h| *h);
-            if ui
-                .add_enabled(complete && !busy, egui::Button::new("Guardar y activar"))
-                .on_disabled_hover_text("Graba las 8 tomas")
-                .clicked()
-            {
-                act = Some(Act::Save);
+            ui.add_space(8.0);
+            for (i, present) in have.iter().enumerate() {
+                list_row(ui, |ui| {
+                    if busy {
+                        ui.disable();
+                    }
+                    ui.add_enabled_ui(*present, |ui| {
+                        if icon_button(ui, ic::PLAY, ACCENT, "Escuchar").clicked() {
+                            act = Some(Act::Play(i));
+                        }
+                    });
+                    ui.label(RichText::new(format!("Toma {}", i + 1)).color(if *present { TEXT } else { MUTED }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if action_button(ui, ic::MIC, if *present { "Regrabar" } else { "Grabar" }, 120.0, Kind::Normal).clicked() {
+                            act = Some(Act::Record(i));
+                        }
+                    });
+                });
             }
         });
+        if let Screen::Editor(editor) = &mut self.screen {
+            editor.name = name;
+        }
         act
     }
 
-    /// Dibuja la ventana. Devuelve `false` cuando el usuario la cierra.
-    pub fn show(&mut self, ctx: &egui::Context) -> bool {
-        // Mientras esta ventana está abierta (grabando, escuchando tomas o entrenando) la bandeja no
-        // guarda clips por voz: se renueva en cada repintado.
-        custom::mark_training(&self.paths);
+    /// Dibuja la página dentro del panel central.
+    pub fn show(&mut self, ctx: &egui::Context, fade: f32) {
         self.poll_take();
         self.poll_training();
         self.poll_retrain();
         self.poll_practice();
         self.poll_score();
-        let mut open = true;
+        // Al grabar tomas, o si suena una por los altavoces, la bandeja no debe guardar clips por
+        // voz. En la portada de la página sí: puede quedarse abierta mientras juegas.
+        let quiet = !matches!(self.screen, Screen::Home) || self.quiet_until > std::time::Instant::now();
+        if quiet {
+            custom::mark_training(&self.paths);
+        } else if self.was_quiet {
+            custom::clear_training(&self.paths);
+        }
+        self.was_quiet = quiet;
         let mut act = None;
-        egui::Window::new("Entrenar frase de voz").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.set_width(440.0);
-            act = match &self.screen {
-                Screen::Home => self.home(ui),
-                Screen::Editor(_) => self.editor(ui),
-                Screen::Practice(name) => {
-                    let name = name.clone();
-                    self.practice(ui, &name)
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 26, right: 12, top: 0, bottom: 0 })).show(ctx, |ui| {
+            ui.set_opacity(fade);
+            egui::ScrollArea::vertical().id_salt(std::mem::discriminant(&self.screen)).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width((ui.available_width() - 14.0).min(980.0));
+                ui.add_space(20.0 + (1.0 - fade) * 10.0);
+                if let Some((text, is_error)) = &self.message {
+                    let color = if *is_error { DANGER } else { GOOD };
+                    egui::Frame::new().fill(color.gamma_multiply(0.12)).stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45))).corner_radius(12.0).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(text).color(TEXT));
+                    });
+                    ui.add_space(10.0);
                 }
-            };
-            if let Some((text, is_error)) = &self.message {
-                ui.add_space(6.0);
-                ui.colored_label(if *is_error { DANGER } else { GOOD }, text);
-            }
+                act = match &self.screen {
+                    Screen::Home => self.home(ui),
+                    Screen::Editor(_) => self.editor(ui),
+                    Screen::Practice(name) => {
+                        let name = name.clone();
+                        self.practice(ui, &name)
+                    }
+                };
+                ui.add_space(24.0);
+            });
         });
         if let Some(act) = act {
             self.apply(act);
         }
-        // La ventana pide repintados mientras graba, entrena o espera.
-        ctx.request_repaint_after(Duration::from_millis(50));
-        if !open {
-            stop_playing();
+        if !matches!(self.screen, Screen::Home) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.retrain.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+}
+
+impl Drop for VoicePage {
+    fn drop(&mut self) {
+        stop_playing();
+        if self.was_quiet {
             custom::clear_training(&self.paths);
         }
-        open
     }
+}
+
+/// Barra de progreso fina.
+fn bar(ui: &mut egui::Ui, value: f32, color: Color32) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 6.0), egui::Sense::hover());
+    let v = ui.ctx().animate_value_with_time(resp.id, value.clamp(0.0, 1.0), 0.3);
+    ui.painter().rect_filled(rect, 3.0, FIELD);
+    if v > 0.0 {
+        ui.painter().rect_filled(rect.with_max_x(rect.min.x + (rect.width() * v).max(6.0)), 3.0, color);
+    }
+}
+
+/// Fila de una lista dentro de una tarjeta.
+fn list_row(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(FIELD.gamma_multiply(0.45)).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.set_min_height(36.0);
+            body(ui);
+        });
+    });
 }

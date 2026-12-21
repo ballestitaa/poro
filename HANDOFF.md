@@ -322,3 +322,11 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - La tarjeta «Clip guardado» usa `assets/popup.png` (imagen del usuario, recortada y con esquinas transparentes) en una ventana con transparencia por píxel (`UpdateLayeredWindow`); el texto se dibuja encima con GDI. El test ignorado `popup_renders` la compone a un BMP (`CLIPMACHINE_POPUP_BMP`).
 - Hub, ajustes e instalador comparten paleta azul noche con acento azul hielo, bordes finos en las tarjetas y esquinas más redondeadas.
 - Comprobado con capturas del hub y de los ajustes (copias de prueba con clips falsos). **No verificado**: la tarjeta sobre un juego real, otras escalas de pantalla y las pantallas del editor, del entrenamiento de voz y del instalador con la paleta nueva.
+
+## 2.5.1: hub rediseñado, carátulas y poro gigante
+
+- **Hub rediseñado** (`library_ui.rs`): barra lateral, portada con «Guardar clip ahora» y «Practicar mi frase», agrupación por fecha o juego, orden, selección múltiple y borrado con confirmación. «Tu voz» es una página propia (`--voz` la abre). Editor con pantalla completa, captura de imagen, clip anterior/siguiente y «Para Discord».
+- **Carátulas** (`covers.rs`): `curl.exe` en un hilo, Steam → App Store → Wikipedia, solo con coincidencia exacta de nombre; decodifica con WIC y guarda en `caratulas\` (`.img`, y `.no` durante 7 días si no hay). `NAMES` traduce ejecutables como `RobloxPlayerBeta` al nombre real; la carpeta de los clips no cambia.
+- **Poro gigante** (`popup::giant_poro`, `giant_poro = true`): ventana en capas del alto de la pantalla, atravesable por los clics, sin foco y excluida de la captura. Al volver a una versión anterior hay que quitar `giant_poro` de `config.toml`, porque las claves desconocidas se rechazan.
+- **Sin verificar**: el poro gigante sobre un juego en pantalla completa exclusiva (puede no verse o causar un tirón), «Practicar» con una voz real en la página nueva, y el menú de carátulas con una imagen propia.
+- `cursor::tests::pointer_is_drawn_onto_the_frame` falla de vez en cuando si el puntero está oculto; en la última pasada completa salió en verde.

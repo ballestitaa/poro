@@ -78,7 +78,7 @@ fn read_png(path: &Path) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba))
 }
 
-fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Option<()> {
+pub fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Option<()> {
     let rgb: Vec<u8> = rgba
         .as_chunks::<4>()
         .0

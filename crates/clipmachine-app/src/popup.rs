@@ -3,6 +3,7 @@
 //! con transparencia por píxel; el texto se dibuja encima con GDI.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -56,12 +57,17 @@ pub struct Bitmap {
     pub bgra: Vec<u8>,
 }
 
-/// Reduce la imagen del fondo a `w` píxeles de ancho promediando áreas.
-fn background(w: i32) -> Option<Bitmap> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(ART)).read_info().ok()?;
+/// Píxeles RGBA de un PNG incrustado, con su ancho y su alto.
+fn decode(png: &'static [u8]) -> Option<(Vec<u8>, usize, usize)> {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().ok()?;
     let mut src = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut src).ok()?;
-    let (sw, sh) = (info.width as usize, info.height as usize);
+    Some((src, info.width as usize, info.height as usize))
+}
+
+/// Reduce la imagen del fondo a `w` píxeles de ancho promediando áreas.
+fn background(w: i32) -> Option<Bitmap> {
+    let (src, sw, sh) = decode(ART)?;
     let (dw, dh) = (w as usize, (w as usize * sh + sw / 2) / sw);
     let mut bgra = vec![0u8; dw * dh * 4];
     for y in 0..dh {
@@ -271,6 +277,117 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+const GIANT: &[u8] = include_bytes!("../../../assets/poro_asomado.png");
+
+/// Amplía el poro hasta `h` píxeles de alto con interpolación bilineal.
+fn enlarge(h: i32) -> Option<Bitmap> {
+    let (src, sw, sh) = decode(GIANT)?;
+    let dh = h as usize;
+    let dw = sw * dh / sh;
+    let mut bgra = vec![0u8; dw * dh * 4];
+    let step = |d: usize, from: usize, to: usize| {
+        let at = ((d as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+        (at as usize, (at as usize + 1).min(from - 1), at.fract())
+    };
+    for y in 0..dh {
+        let (y0, y1, fy) = step(y, sh, dh);
+        for x in 0..dw {
+            let (x0, x1, fx) = step(x, sw, dw);
+            let mut sum = [0f32; 4];
+            for (sy, sx, k) in [(y0, x0, (1.0 - fy) * (1.0 - fx)), (y0, x1, (1.0 - fy) * fx), (y1, x0, fy * (1.0 - fx)), (y1, x1, fy * fx)] {
+                let p = &src[(sy * sw + sx) * 4..][..4];
+                let a = f32::from(p[3]) / 255.0 * k;
+                for c in 0..3 {
+                    sum[c] += f32::from(p[c]) * a;
+                }
+                sum[3] += 255.0 * a;
+            }
+            bgra[(y * dw + x) * 4..][..4].copy_from_slice(&[sum[2] as u8, sum[1] as u8, sum[0] as u8, sum[3] as u8]);
+        }
+    }
+    Some(Bitmap { w: dw as i32, h, bgra })
+}
+
+/// Broma: un poro tan alto como la pantalla sube desde abajo, mira y se va. Los clics lo
+/// atraviesan y no roba el foco, así que la partida sigue debajo.
+pub fn giant_poro() {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("poro-gigante".into()).spawn(|| {
+        unsafe {
+            if run_giant().is_none() {
+                tracing::warn!("no se pudo mostrar el poro gigante");
+            }
+        }
+        BUSY.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+/// Muestra el poro gigante y vuelve cuando se ha ido. Dice si quedó excluido de la captura.
+pub unsafe fn run_giant() -> Option<bool> {
+    const RISE: f32 = 0.35;
+    const STAY: f32 = 0.9;
+    const LEAVE: f32 = 0.3;
+    let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let poro = enlarge(sh)?;
+    let x = (sw - poro.w) / 2;
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+        w!("STATIC"),
+        w!("Poro gigante"),
+        WS_POPUP,
+        x,
+        sh,
+        poro.w,
+        poro.h,
+        None,
+        None,
+        None,
+        None,
+    )
+    .ok()?;
+    // Fuera de la captura: si no, taparía medio clip siguiente.
+    let hidden = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
+    if !hidden {
+        tracing::warn!("el poro gigante puede salir en la grabación");
+    }
+    if !upload(hwnd, &poro, (x, sh)) {
+        let _ = DestroyWindow(hwnd);
+        return None;
+    }
+    drop(poro);
+    let _ = UpdateLayeredWindow(hwnd, None, None, None, None, None, COLORREF(0), Some(&blend(255)), ULW_ALPHA);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let start = Instant::now();
+    let mut msg = MSG::default();
+    loop {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        let t = start.elapsed().as_secs_f32();
+        if t >= RISE + STAY + LEAVE {
+            break;
+        }
+        // Fracción escondida por debajo de la pantalla: frena al llegar y acelera al irse.
+        let below = if t < RISE {
+            (1.0 - t / RISE).powi(3)
+        } else if t < RISE + STAY {
+            0.0
+        } else {
+            ((t - RISE - STAY) / LEAVE).powi(2)
+        };
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, (sh as f32 * below) as i32, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        std::thread::sleep(std::time::Duration::from_millis(7));
+    }
+    let _ = DestroyWindow(hwnd);
+    Some(hidden)
 }
 
 /// Sonido de "clip guardado": dos notas breves sintetizadas, sin archivos externos.

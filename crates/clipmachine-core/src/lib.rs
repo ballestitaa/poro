@@ -301,6 +301,8 @@ pub struct Config {
     pub hotkey: String,
     /// Tarjeta de aviso al guardar un clip.
     pub popup: bool,
+    /// Broma: un poro gigante ocupa la pantalla un momento al guardar un clip.
+    pub giant_poro: bool,
     /// Sonido al guardar un clip.
     pub sound: bool,
     pub video: VideoEncoderConfig,
@@ -322,6 +324,7 @@ impl Default for Config {
             clip_seconds: 30,
             hotkey: "F9".into(),
             popup: true,
+            giant_poro: true,
             sound: true,
             video: VideoEncoderConfig::default(),
             color: ColorConfig::default(),

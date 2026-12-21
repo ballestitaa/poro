@@ -12,7 +12,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 #[allow(dead_code)]
 #[path = "../../clipmachine-player/src/theme.rs"]
 mod theme;
-use theme::{action_button, anim, ic, icon, logo_texture, mix, paint_icon, paint_logo, window_icon, Kind, ACCENT, BG, CARD, FIELD, MUTED, ON_ACCENT, PANEL, SELECTED, TEXT};
+use theme::{action_button, anim, bold, bold_font, ic, logo_texture, mix, paint_icon, paint_logo, panel_card, window_icon, Kind, ACCENT, BG, CARD, FIELD, MUTED, ON_ACCENT, RAIL, SELECTED, TEXT};
 
 /// Código de salida que la bandeja interpreta como "guardado, recarga".
 const EXIT_SAVED: i32 = 10;
@@ -39,10 +39,10 @@ impl Section {
         match self {
             Section::Clips => ic::FOLDER,
             Section::Voice => ic::MIC,
-            Section::Alerts => ic::SAVE,
+            Section::Alerts => "\u{EA8F}",
             Section::Video => ic::LIBRARY,
-            Section::Tracks => ic::GAME,
-            Section::About => ic::SETTINGS,
+            Section::Tracks => "\u{E767}",
+            Section::About => ic::INFO,
         }
     }
 
@@ -60,11 +60,11 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::Clips => "Qué se guarda, cuánto dura y dónde",
-            Section::Voice => "Guarda un clip diciendo «poro clipea eso», sin tocar el teclado",
+            Section::Voice => "Guarda un clip diciendo tu frase, sin tocar el teclado",
             Section::Alerts => "Qué pasa cuando se guarda un clip",
             Section::Video => "Resolución, fotogramas por segundo y calidad de lo que se graba",
             Section::Tracks => "Cada pista queda separada dentro del mismo MP4",
-            Section::About => "Qué versión de Poro tienes instalada",
+            Section::About => "Tu versión de Poro y una tontería",
         }
     }
 }
@@ -192,18 +192,16 @@ impl App {
 }
 
 fn card(ui: &mut egui::Ui, title: &str, subtitle: &str, body: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new().fill(CARD).corner_radius(12.0).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).size(17.0).strong().color(Color32::WHITE));
+    panel_card(ui, |ui| {
+        ui.label(bold(title, 17.0).color(Color32::WHITE));
         if !subtitle.is_empty() {
-            ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+            ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
         }
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
+        ui.add_space(10.0);
+        ui.spacing_mut().item_spacing.y = 10.0;
         body(ui);
     });
-    ui.add_space(12.0);
+    ui.add_space(10.0);
 }
 
 /// Interruptor con su texto al lado.
@@ -250,7 +248,7 @@ fn quality_cards(ui: &mut egui::Ui, bitrate_bps: &mut u32) {
                 paint_icon(p, rect.right_top() + egui::vec2(-16.0, 16.0), "\u{E73E}", 14.0 * sel, ACCENT);
             }
             let (title, detail) = name.split_once(" · ").unwrap_or((name, ""));
-            p.text(rect.min + egui::vec2(14.0, 16.0), egui::Align2::LEFT_CENTER, title, egui::FontId::proportional(15.0), Color32::WHITE);
+            p.text(rect.min + egui::vec2(14.0, 16.0), egui::Align2::LEFT_CENTER, title, bold_font(14.5), Color32::WHITE);
             p.text(rect.min + egui::vec2(14.0, 42.0), egui::Align2::LEFT_CENTER, detail, egui::FontId::proportional(12.5), MUTED);
             if resp.clicked() {
                 *bitrate_bps = m * 1_000_000;
@@ -284,9 +282,9 @@ fn device_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, current: &mut Opti
 }
 
 /// Abre el hub con la biblioteca de clips (otro proceso, junto a este ejecutable).
-fn open_hub() {
+fn open_hub(page: Option<&str>) {
     if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-hub.exe"))) {
-        let _ = std::process::Command::new(exe).spawn();
+        let _ = std::process::Command::new(exe).args(page).spawn();
     }
 }
 
@@ -325,7 +323,8 @@ impl eframe::App for App {
         }
 
         egui::TopBottomPanel::bottom("footer")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(20, 12)))
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin::symmetric(20, 12)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(e) = &self.error {
@@ -342,7 +341,7 @@ impl eframe::App for App {
                 });
             });
 
-        egui::SidePanel::left("nav").exact_width(250.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(16))).show(ctx, |ui| {
+        egui::SidePanel::left("nav").exact_width(236.0).resizable(false).show_separator_line(false).frame(egui::Frame::new().fill(RAIL).inner_margin(egui::Margin::same(14))).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let (logo, lresp) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
                 let hover = anim(ctx, "logo-hover", lresp.hovered(), 0.18);
@@ -351,7 +350,7 @@ impl eframe::App for App {
                 }
                 let size = 32.0 + 4.0 * hover;
                 paint_logo(ui.painter(), &self.logo, egui::Rect::from_center_size(logo.center(), egui::vec2(size, size)));
-                ui.label(RichText::new("Ajustes").size(19.0).strong().color(Color32::WHITE));
+                ui.label(bold("Ajustes", 20.0).color(Color32::WHITE));
             });
             ui.add_space(14.0);
             for s in Section::ALL {
@@ -363,24 +362,24 @@ impl eframe::App for App {
                     ctx.request_repaint();
                 }
                 let p = ui.painter();
-                p.rect_filled(rect, 8.0, mix(mix(PANEL, Color32::from_rgb(27, 37, 51), hover), SELECTED, sel));
+                p.rect_filled(rect, 10.0, mix(mix(RAIL, CARD, hover), SELECTED, sel));
                 if sel > 0.0 {
                     p.rect_filled(egui::Rect::from_center_size(rect.left_center() + egui::vec2(3.0, 0.0), egui::vec2(3.0, 20.0 * sel)), 2.0, ACCENT);
                 }
                 paint_icon(p, rect.left_center() + egui::vec2(22.0 + 2.0 * sel, 0.0), s.glyph(), 16.0, mix(MUTED, ACCENT, sel.max(hover * 0.6)));
-                p.text(rect.left_center() + egui::vec2(44.0 + 2.0 * sel, 0.0), egui::Align2::LEFT_CENTER, s.title(), egui::FontId::proportional(15.0), mix(Color32::from_rgb(196, 210, 226), Color32::WHITE, sel));
+                p.text(rect.left_center() + egui::vec2(44.0 + 2.0 * sel, 0.0), egui::Align2::LEFT_CENTER, s.title(), if selected { bold_font(14.5) } else { egui::FontId::proportional(14.5) }, mix(Color32::from_rgb(196, 210, 226), Color32::WHITE, sel));
                 if resp.clicked() {
                     self.section = s;
                 }
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 if action_button(ui, ic::LIBRARY, "Biblioteca de clips", ui.available_width(), Kind::Normal).clicked() {
-                    open_hub();
+                    open_hub(None);
                 }
             });
         });
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin::symmetric(40, 24))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 32, right: 14, top: 22, bottom: 0 })).show(ctx, |ui| {
             if self.section != self.shown_section {
                 self.shown_section = self.section;
                 self.section_since = std::time::Instant::now();
@@ -393,13 +392,10 @@ impl eframe::App for App {
             ui.set_opacity(fade);
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space((1.0 - fade) * 12.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(icon(self.section.glyph(), 40.0, Color32::from_rgb(196, 210, 226)));
-                    ui.label(RichText::new(self.section.title()).size(24.0).strong().color(Color32::WHITE));
-                    ui.label(RichText::new(self.section.blurb()).size(13.5).color(MUTED));
-                });
-                ui.add_space(18.0);
-                ui.set_max_width(ui.available_width().min(900.0));
+                ui.set_max_width((ui.available_width() - 14.0).min(860.0));
+                ui.label(bold(self.section.title(), 24.0).color(Color32::WHITE));
+                ui.label(RichText::new(self.section.blurb()).color(MUTED));
+                ui.add_space(14.0);
                 match self.section {
                     Section::Clips => {
                 card(ui, "Clips", "Qué se guarda y dónde", |ui| {
@@ -432,7 +428,6 @@ impl eframe::App for App {
                         }
                     });
                 });
-                        ui.add_space(14.0);
                         card(ui, "Espacio en disco", "Borra solos los clips más antiguos (van a la papelera). Los favoritos nunca se borran", |ui| {
                             let mut gb_on = self.cfg.retention.max_gb.is_some();
                             toggle(ui, &mut gb_on, "Limitar el espacio que ocupan los clips");
@@ -459,7 +454,12 @@ impl eframe::App for App {
                         });
                     }
                     Section::Voice => {
-                card(ui, "Voz", "Di «poro clipea eso» y se guarda el clip, sin tocar el teclado", |ui| {
+                card(ui, "Tu frase", "Crea la tuya, graba voces correctas cuando quieras y responde las dudas del detector", |ui| {
+                    if action_button(ui, ic::MIC, "Abrir «Tu voz»", 190.0, Kind::Primary).clicked() {
+                        open_hub(Some("--voz"));
+                    }
+                });
+                card(ui, "Detección", "Usa el micrófono de las pistas de audio, sin conexión", |ui| {
                     toggle(ui, &mut self.cfg.voice.enabled, "Activar guardado por voz");
                     let label = if self.cfg.voice.enabled { "Pausar: no guardar clips por voz" } else { "Reanudar el guardado por voz" };
                     if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(260.0, 28.0))).clicked() {
@@ -467,7 +467,7 @@ impl eframe::App for App {
                         self.apply_voice_enabled();
                     }
                     ui.label(RichText::new("La pausa se aplica al momento, sin pulsar Guardar.").size(12.0).color(MUTED));
-                    ui.label(RichText::new("Usa el micrófono de las pistas de audio y se detecta sin conexión. Tras un clip, espera 4 s antes de aceptar otro.").size(12.0).color(MUTED));
+                    ui.label(RichText::new("Tras un clip, espera 4 s antes de aceptar otro.").size(12.0).color(MUTED));
                     ui.add_space(8.0);
                     row(ui, "Sensibilidad", |ui| {
                         let slider = ui.add(egui::Slider::new(&mut self.cfg.voice.threshold, 0.45..=0.85).step_by(0.01).fixed_decimals(2));
@@ -481,7 +481,7 @@ impl eframe::App for App {
                     self.level_meter(ui);
                     ui.add_space(8.0);
                     toggle(ui, &mut self.cfg.voice.save_doubts, "Guardar audio de las dudas para que la voz aprenda");
-                    ui.label(RichText::new("Con una frase personalizada, si Poro duda sin disparar guarda 3 s de tu micro (máximo 30, se borran a los 3 días) para que los revises en «Entrenar frase de voz». Se queda en tu PC.").size(12.0).color(MUTED));
+                    ui.label(RichText::new("Con una frase personalizada, si Poro duda sin disparar guarda 3 s de tu micro (máximo 30, se borran a los 3 días) para que los revises en «Tu voz». Se queda en tu PC.").size(12.0).color(MUTED));
                 });
                     }
                     Section::Alerts => {
@@ -585,6 +585,10 @@ impl eframe::App for App {
                         });
                     }
                 });
+                        card(ui, "Broma", "Porque sí", |ui| {
+                            toggle(ui, &mut self.cfg.giant_poro, "Poro gigante en toda la pantalla al guardar un clip");
+                            ui.label(RichText::new("Dura segundo y medio, no roba el ratón ni el teclado y no sale en tus clips. Pulsa «Guardar y aplicar» para cambiarlo.").size(12.0).color(MUTED));
+                        });
                     }
                     Section::Tracks => {
                 card(ui, "Pistas de audio", "Cada pista queda separada dentro del mismo MP4", |ui| {
