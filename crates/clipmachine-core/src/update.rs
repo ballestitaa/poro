@@ -84,7 +84,9 @@ pub fn latest() -> Option<Release> {
 }
 
 /// Descarga el instalador a la carpeta temporal y lo ejecuta en modo silencioso: cierra Poro,
-/// actualiza conservando los ajustes y lo vuelve a abrir.
+/// actualiza conservando los ajustes y lo vuelve a abrir. Espera a que el instalador termine:
+/// si quien llama fue cerrado por él, esta función no llega a volver; si vuelve con `Ok`, la
+/// actualización está instalada pero este proceso sigue abierto. Con `Err` el mensaje dice qué falló.
 pub fn download_and_install(release: &Release) -> Result<(), String> {
     if !release.installer_url.starts_with(DOWNLOAD_PREFIX) {
         return Err("dirección de descarga no válida".into());
@@ -113,10 +115,16 @@ pub fn download_and_install(release: &Release) -> Result<(), String> {
             return Err("la descarga no coincide con la huella publicada; se descarta".into());
         }
     }
-    Command::new(&file)
+    let error_file = std::env::temp_dir().join("poro-setup-error.txt");
+    let _ = std::fs::remove_file(&error_file);
+    let status = Command::new(&file)
         .arg("--silent")
-        .spawn()
+        .status()
         .map_err(|e| format!("no se pudo lanzar el instalador: {e}"))?;
+    if !status.success() {
+        let why = std::fs::read_to_string(&error_file).unwrap_or_else(|_| format!("el instalador terminó con {status}"));
+        return Err(why);
+    }
     Ok(())
 }
 

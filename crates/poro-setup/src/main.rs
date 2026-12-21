@@ -98,16 +98,16 @@ struct Existing {
     dir: PathBuf,
     autostart: bool,
     desktop_icon: bool,
-    was_running: bool,
 }
 
-fn running() -> bool {
+/// ¿Hay un proceso con este nombre de ejecutable en marcha?
+fn running(image: &str) -> bool {
     use std::os::windows::process::CommandExt;
     Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq poro.exe", "/NH"])
+        .args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
         .creation_flags(0x0800_0000)
         .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("poro.exe"))
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains(image))
 }
 
 fn detect_existing() -> Option<Existing> {
@@ -120,7 +120,6 @@ fn detect_existing() -> Option<Existing> {
         dir,
         autostart: reg_read(RUN_KEY, "Poro").is_some(),
         desktop_icon: desktop().exists(),
-        was_running: running(),
     })
 }
 
@@ -166,11 +165,12 @@ struct Options {
     files_only: bool,
     /// Carpeta de una instalación anterior de la que traer la configuración.
     previous_dir: Option<PathBuf>,
-    /// Volver a abrir Poro al terminar (estaba abierto al actualizar).
-    relaunch: bool,
 }
 
 fn install(opts: &Options, progress: &AtomicUsize) -> Result<(), String> {
+    // Lo que estaba abierto (la bandeja y/o el hub, que puede ser quien lanzó la actualización)
+    // se vuelve a abrir al terminar. Hay que mirarlo antes de cerrarlo.
+    let (tray_was_open, hub_was_open) = (running("poro.exe"), running("poro-hub.exe"));
     if !opts.files_only {
         stop_running();
     }
@@ -228,8 +228,11 @@ fn install(opts: &Options, progress: &AtomicUsize) -> Result<(), String> {
     reg_dword(UNINSTALL_KEY, "NoModify", 1);
     reg_dword(UNINSTALL_KEY, "NoRepair", 1);
     reg_dword(UNINSTALL_KEY, "EstimatedSize", (all.iter().map(|e| e.raw_len).sum::<usize>() / 1024) as u32);
-    if opts.relaunch {
+    if tray_was_open {
         let _ = Command::new(&exe).current_dir(&opts.dir).spawn();
+    }
+    if hub_was_open {
+        let _ = Command::new(&hub).current_dir(&opts.dir).spawn();
     }
     Ok(())
 }
@@ -296,7 +299,6 @@ impl Setup {
             autostart: self.autostart,
             files_only: false,
             previous_dir: self.existing.as_ref().map(|e| e.dir.clone()),
-            relaunch: self.existing.as_ref().is_some_and(|e| e.was_running),
         };
         let (progress, result, ctx) = (self.progress.clone(), self.result.clone(), ctx.clone());
         std::thread::spawn(move || {
@@ -435,7 +437,6 @@ fn main() -> eframe::Result {
             autostart: existing.as_ref().is_some_and(|e| e.autostart),
             files_only: args.iter().any(|a| a == "--test"),
             previous_dir: existing.as_ref().map(|e| e.dir.clone()),
-            relaunch: existing.as_ref().is_some_and(|e| e.was_running),
         };
         let code = match install(&opts, &AtomicUsize::new(0)) {
             Ok(()) => 0,

@@ -29,10 +29,11 @@ enum Section {
     Alerts,
     Video,
     Tracks,
+    About,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [Section::Clips, Section::Voice, Section::Alerts, Section::Video, Section::Tracks];
+    const ALL: [Section; 6] = [Section::Clips, Section::Voice, Section::Alerts, Section::Video, Section::Tracks, Section::About];
 
     fn glyph(self) -> &'static str {
         match self {
@@ -41,6 +42,7 @@ impl Section {
             Section::Alerts => ic::SAVE,
             Section::Video => ic::LIBRARY,
             Section::Tracks => ic::GAME,
+            Section::About => ic::SETTINGS,
         }
     }
 
@@ -51,6 +53,7 @@ impl Section {
             Section::Alerts => "Avisos",
             Section::Video => "Vídeo",
             Section::Tracks => "Pistas de audio",
+            Section::About => "Acerca de",
         }
     }
 
@@ -61,6 +64,7 @@ impl Section {
             Section::Alerts => "Qué pasa cuando se guarda un clip",
             Section::Video => "Resolución, fotogramas por segundo y calidad de lo que se graba",
             Section::Tracks => "Cada pista queda separada dentro del mismo MP4",
+            Section::About => "Qué versión de Poro tienes instalada",
         }
     }
 }
@@ -421,6 +425,13 @@ impl eframe::App for App {
                                 ui.selectable_value(&mut self.cfg.monitor, m, format!("Monitor {}", m + 1));
                             }
                         });
+                    });
+                });
+                    }
+                    Section::About => {
+                card(ui, "Poro", "La versión que estás usando ahora", |ui| {
+                    row(ui, "Versión", |ui| {
+                        ui.label(RichText::new(env!("CARGO_PKG_VERSION")).strong().color(Color32::WHITE));
                     });
                 });
                     }

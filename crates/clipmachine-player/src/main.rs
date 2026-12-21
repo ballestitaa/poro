@@ -77,6 +77,8 @@ enum UpdateState {
     None,
     Available(clipmachine_core::update::Release),
     Installing,
+    /// El instalador terminó y este hub sigue abierto (no lo cerró): hay que reabrir Poro.
+    Done,
     Failed(String),
 }
 
@@ -1124,11 +1126,26 @@ impl App {
                             }
                             UpdateState::Installing => {
                                 ui.label(
-                                    RichText::new("Descargando la actualización… Poro se cerrará y se abrirá solo.")
+                                    RichText::new("Instalando la actualización… Poro se cerrará y se abrirá solo.")
                                         .size(14.0)
                                         .color(TEXT),
                                 );
                                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                            }
+                            UpdateState::Done => {
+                                ui.label(
+                                    RichText::new("Poro se ha actualizado. Ciérralo y ábrelo de nuevo para usar la versión nueva.")
+                                        .size(14.0)
+                                        .color(TEXT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(ui, "", "Cerrar", 80.0, Kind::Normal).clicked() {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
                             }
                             UpdateState::Failed(e) => {
                                 ui.label(
@@ -1162,12 +1179,14 @@ impl App {
             let state = self.update.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                if let Err(e) = clipmachine_core::update::download_and_install(&r) {
-                    if let Ok(mut st) = state.lock() {
-                        *st = UpdateState::Failed(e);
-                    }
-                    ctx.request_repaint();
+                let result = clipmachine_core::update::download_and_install(&r);
+                if let Ok(mut st) = state.lock() {
+                    *st = match result {
+                        Ok(()) => UpdateState::Done,
+                        Err(e) => UpdateState::Failed(e),
+                    };
                 }
+                ctx.request_repaint();
             });
         }
     }
