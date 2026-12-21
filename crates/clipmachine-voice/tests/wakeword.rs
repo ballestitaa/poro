@@ -8,7 +8,7 @@ use clipmachine_voice::{Detector, Paths, Trigger};
 
 fn paths() -> Option<Paths> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let p = Paths { runtime_dll: root.join("vendor/runtime/onnxruntime.dll"), model_dir: root.join("wakeword") };
+    let p = Paths { runtime_dll: root.join("vendor/runtime/onnxruntime.dll"), model_dir: root.join("wakeword"), data_dir: root.join("target") };
     p.runtime_dll.exists().then_some(p)
 }
 
@@ -91,4 +91,48 @@ fn spawned_thread_fires_on_a_real_recording() {
     }
     std::thread::sleep(std::time::Duration::from_secs(1));
     assert_eq!(fired.load(SeqCst), 1, "debe disparar una sola vez");
+}
+
+/// Entrena la frase personalizada con 8 tomas de una misma voz sintética y comprueba, con
+/// `Detector` y `Trigger` como en directo, que dispara con otras tomas de esa voz y no con habla
+/// ajena. Mismas variables de entorno que `real_recordings`.
+#[test]
+#[ignore]
+fn custom_phrase_trains_from_eight_takes() {
+    let (Some(mut p), Ok(pos), Ok(neg)) = (paths(), std::env::var("CLIPMACHINE_WAKE_POSITIVES"), std::env::var("CLIPMACHINE_WAKE_NEGATIVES")) else {
+        return;
+    };
+    p.data_dir = std::env::temp_dir().join("poro_custom_test");
+    std::fs::create_dir_all(&p.data_dir).unwrap();
+    let wavs = |dir: &str, pat: &str| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wav") && p.to_string_lossy().contains(pat)).collect();
+        v.sort();
+        v
+    };
+    // Una toma real lleva silencio antes y después de la frase.
+    let take = |w: &PathBuf| -> Vec<f32> {
+        let mut t = vec![0.0; 16_000];
+        t.extend(read_wav(w));
+        t.extend(std::iter::repeat_n(0.0, 16_000));
+        t
+    };
+    let positives = wavs(&pos, "davefx");
+    let takes: Vec<Vec<f32>> = positives[..8].iter().map(take).collect();
+    let started = Instant::now();
+    let report = clipmachine_voice::custom::train_custom(&p, &takes).expect("entrena");
+    println!(
+        "entrenado en {:?}: {} positivos, {} negativos, media positivos {:.2}, falsos {:.3}",
+        started.elapsed(), report.positives, report.negatives, report.positive_mean, report.negative_false_rate
+    );
+    let mut d = Detector::new(&p).unwrap();
+    assert!(d.is_custom());
+    let held_out = &positives[8..48];
+    let hit = held_out.iter().filter(|w| fires(&mut d, &take(w))).count();
+    let mut false_hits = |pat: &str| wavs(&neg, pat).iter().take(100).filter(|w| fires(&mut d, &take(w))).count();
+    let (fp_real, fp_hard) = (false_hits("jordi"), false_hits("hardneg"));
+    println!("aciertos con otras tomas: {hit}/{}  falsos positivos: habla real {fp_real}/100, parecidos {fp_hard}/100", held_out.len());
+    clipmachine_voice::custom::remove_custom(&p).unwrap();
+    assert!(!Detector::new(&p).unwrap().is_custom(), "sin archivo vuelve al modelo por defecto");
+    assert!(hit * 10 >= held_out.len() * 7);
+    assert!(fp_real <= 3 && fp_hard <= 10);
 }

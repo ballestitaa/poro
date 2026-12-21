@@ -8,7 +8,7 @@ dlls = ["onnxruntime.dll"]
 items = [(f, os.path.join(rel, f)) for f in exes] + [(f, os.path.join(runtime, f)) for f in dlls]
 # Los tres modelos del detector de voz (openWakeWord) van a `wakeword\` junto al exe.
 for n in sorted(os.listdir(os.path.join(root, "wakeword"))):
-    if n.endswith(".onnx"):
+    if n.endswith((".onnx", ".bin")):
         items.append(("wakeword/" + n, os.path.join(root, "wakeword", n)))
 out = bytearray()
 for name, full in items:

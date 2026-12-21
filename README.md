@@ -6,7 +6,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 
 - **Captura de pantalla completa** con la GPU NVIDIA (NVENC, H.264) y un buffer circular en RAM (unos 100 MB con la configuración por defecto).
 - **Pistas de audio separadas** dentro del mismo MP4: todo el sistema, un micrófono concreto, una aplicación (`Discord.exe`, `Spotify.exe`...) o el juego en primer plano, que se detecta solo. Cada una con su dispositivo y su ganancia automática.
-- **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime).
+- **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime). Desde el hub, «Entrenar voz» te deja usar tu propia frase: grabas 8 tomas y se entrena en local en un segundo; un botón vuelve a «poro clipea eso».
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
 - **Aviso estilo Medal** al guardar (tarjeta arriba a la derecha y un sonido), que también sale en tus grabaciones.
 - **Hub de clips** (`poro-hub.exe`): biblioteca con miniaturas ordenadas por juego, búsqueda, **favoritos** con su propia pestaña, y el reproductor/editor en la misma ventana (una línea por pista de audio con su volumen, silencio y solo; exporta una copia con los ajustes sin recodificar el vídeo; renombrar y eliminar a la papelera). La barra superior muestra si Poro está grabando y los atajos activos.
@@ -35,7 +35,7 @@ Rust estable (MSVC) y Python 3.
 cargo build --release -p clipmachine-app -p clipmachine-ui -p clipmachine-player
 ```
 
-Para el instalador hace falta, en `vendor\runtime\` (no está en el repositorio por tamaño), `onnxruntime.dll` 1.22.x de [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) para Windows x64 (`lib\onnxruntime.dll` dentro de `onnxruntime-win-x64-1.22.0.zip`). Los tres modelos del detector de voz sí están en el repositorio, en `wakeword\`.
+Para el instalador hace falta, en `vendor\runtime\` (no está en el repositorio por tamaño), `onnxruntime.dll` 1.22.x de [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) para Windows x64 (`lib\onnxruntime.dll` dentro de `onnxruntime-win-x64-1.22.0.zip`). Los tres modelos del detector de voz y `neg_embeddings.bin` (negativos para entrenar tu frase; lo genera `tools\export_neg_embeddings.py`) sí están en el repositorio, en `wakeword\`.
 
 ```powershell
 python package.py                       # crea crates\poro-setup\payload.bin

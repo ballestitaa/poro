@@ -10,6 +10,7 @@ mod library;
 mod mp4;
 mod theme;
 mod video;
+mod voice_train;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -126,6 +127,8 @@ struct App {
     settings_child: Option<std::process::Child>,
     logo: egui::TextureHandle,
     update: Arc<Mutex<UpdateState>>,
+    /// Ventana para entrenar la frase de voz, mientras está abierta.
+    voice_modal: Option<voice_train::Modal>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
     view: (Page, Option<String>),
     view_since: std::time::Instant,
@@ -322,7 +325,8 @@ impl App {
         if let Ok(cfg) = clipmachine_core::Config::load(&self.exe_dir.join("config.toml")) {
             self.status.hotkey = cfg.hotkey.clone();
             self.status.clip_seconds = cfg.clip_seconds;
-            self.status.voice = cfg.voice.enabled.then(|| "poro clipea eso".to_string());
+            let phrase = if self.exe_dir.join("custom_wakeword.bin").exists() { "tu frase" } else { "poro clipea eso" };
+            self.status.voice = cfg.voice.enabled.then(|| phrase.to_string());
             self.lib.set_root(cfg.output_dir);
         }
         self.status.disk_free = disk_free(self.lib.root());
@@ -963,6 +967,7 @@ impl App {
     fn top_bar(&mut self, ctx: &egui::Context) {
         let mut go_back = false;
         let mut start = false;
+        let mut train_voice = false;
         egui::TopBottomPanel::top("top")
             .frame(
                 egui::Frame::new()
@@ -1046,6 +1051,14 @@ impl App {
                             ui.label(RichText::new("Voz desactivada").size(13.0).color(MUTED));
                         }
                     }
+                    if self.status.voice.is_some()
+                        && ui
+                            .add(egui::Button::new("Entrenar voz").corner_radius(8.0))
+                            .on_hover_text("Graba 8 tomas para que Poro te entienda con tu propia frase")
+                            .clicked()
+                    {
+                        train_voice = true;
+                    }
                 });
             });
         if go_back {
@@ -1054,6 +1067,10 @@ impl App {
         if start {
             self.start_tray();
             self.status.tray_running = true;
+        }
+        if train_voice && self.voice_modal.is_none() {
+            let config = clipmachine_core::Config::load(&self.exe_dir.join("config.toml")).ok();
+            self.voice_modal = Some(voice_train::Modal::new(config.as_ref()));
         }
     }
 
@@ -1976,6 +1993,9 @@ impl eframe::App for App {
             }
         }
         self.export_window(ctx);
+        if self.voice_modal.as_mut().is_some_and(|m| !m.show(ctx)) {
+            self.voice_modal = None;
+        }
     }
 }
 
@@ -2084,6 +2104,7 @@ fn main() -> eframe::Result {
                 settings_child: None,
                 logo: logo_texture(&cc.egui_ctx),
                 update: update_state,
+                voice_modal: None,
                 view: (Page::Library, None),
                 view_since: std::time::Instant::now(),
                 fade: 1.0,

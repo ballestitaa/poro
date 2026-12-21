@@ -329,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-app"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-audio",
  "clipmachine-buffer",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-audio"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-core",
  "rtrb",
@@ -361,14 +361,14 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-buffer"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-core",
 ]
 
 [[package]]
 name = "clipmachine-capture"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-core",
  "thiserror 2.0.21",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-core"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -387,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-muxer"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-core",
  "thiserror 2.0.21",
@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-nvenc"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-core",
  "kodecs-nvenc",
@@ -406,11 +406,12 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-player"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-audio",
  "clipmachine-core",
  "clipmachine-muxer",
+ "clipmachine-voice",
  "cpal",
  "eframe",
  "png",
@@ -422,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-ui"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "clipmachine-audio",
  "clipmachine-core",
@@ -434,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "clipmachine-voice"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "ort",
  "rtrb",
@@ -2051,7 +2052,7 @@ dependencies = [
 
 [[package]]
 name = "poro-setup"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "eframe",
  "flate2",

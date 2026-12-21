@@ -2,6 +2,11 @@
 //! Reutiliza el PCM del micro que ya captura la pista de audio y encadena tres modelos ONNX
 //! (espectrograma mel -> embedding -> clasificador) con ONNX Runtime, cargado desde
 //! `onnxruntime.dll`. Los parámetros son los validados en `wakeword_trainer/test_mic.py`.
+//!
+//! Si el usuario ha calibrado su propia frase (`custom_wakeword.bin`, ver [`custom`]), el
+//! clasificador final es un modelo lineal entrenado en local en vez de `poro_clipea_eso.onnx`.
+
+pub mod custom;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -26,18 +31,25 @@ const THRESHOLD: f32 = 0.65;
 const CONSECUTIVE_FRAMES: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(4);
 
-/// Dónde están `onnxruntime.dll` y los tres modelos.
+/// Dónde están `onnxruntime.dll`, los tres modelos y la frase personalizada.
 #[derive(Clone)]
 pub struct Paths {
     pub runtime_dll: PathBuf,
     pub model_dir: PathBuf,
+    /// Carpeta de `config.toml`; ahí se guarda `custom_wakeword.bin`.
+    pub data_dir: PathBuf,
 }
 
 impl Paths {
-    /// Instalación normal: `onnxruntime.dll` junto al ejecutable y modelos en `wakeword\`.
+    /// Instalación normal: `onnxruntime.dll` y `config.toml` junto al ejecutable y modelos en `wakeword\`.
     pub fn beside_exe() -> Self {
         let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-        Self { runtime_dll: dir.join("onnxruntime.dll"), model_dir: dir.join("wakeword") }
+        Self { runtime_dll: dir.join("onnxruntime.dll"), model_dir: dir.join("wakeword"), data_dir: dir }
+    }
+
+    /// Modelo de la frase personalizada del usuario (puede no existir).
+    pub fn custom_model(&self) -> PathBuf {
+        self.data_dir.join("custom_wakeword.bin")
     }
 }
 
@@ -55,14 +67,25 @@ impl Drop for VoiceHandle {
     }
 }
 
-/// Los tres modelos encadenados y los búferes deslizantes entre ellos.
-pub struct Detector {
+/// Espectrograma mel y embedding encadenados, con los búferes deslizantes entre ellos.
+/// Es la parte común a la detección y al entrenamiento de la frase personalizada.
+pub struct Features {
     mel: Session,
     emb: Session,
-    wake: Session,
     audio: Vec<f32>,
     mel_buf: Vec<f32>,
     emb_buf: Vec<f32>,
+}
+
+/// Último paso: de los 16 embeddings a la probabilidad de la frase.
+enum Classifier {
+    Onnx(Session),
+    Linear(custom::LinearModel),
+}
+
+pub struct Detector {
+    features: Features,
+    classifier: Classifier,
 }
 
 fn load(dir: &Path, name: &str) -> Result<Session, String> {
@@ -84,7 +107,7 @@ fn run(session: &mut Session, shape: [usize; 4], data: &[f32]) -> Result<Vec<f32
     Ok(out.to_vec())
 }
 
-impl Detector {
+impl Features {
     pub fn new(paths: &Paths) -> Result<Self, String> {
         if !paths.runtime_dll.exists() {
             return Err(format!("falta {}", paths.runtime_dll.display()));
@@ -93,7 +116,6 @@ impl Detector {
         Ok(Self {
             mel: load(&paths.model_dir, "melspectrogram.onnx")?,
             emb: load(&paths.model_dir, "embedding_model.onnx")?,
-            wake: load(&paths.model_dir, "poro_clipea_eso.onnx")?,
             audio: vec![0.0; CHUNK + MEL_OVERLAP],
             mel_buf: vec![0.0; MEL_WINDOW * MEL_BANDS],
             emb_buf: vec![0.0; EMB_FRAMES * EMB_DIM],
@@ -107,9 +129,9 @@ impl Detector {
         }
     }
 
-    /// Procesa 80 ms de PCM mono a 16 kHz (valores de i16 sin normalizar) y devuelve la
-    /// probabilidad de la frase.
-    pub fn feed(&mut self, chunk: &[f32]) -> Result<f32, String> {
+    /// Procesa 80 ms de PCM mono a 16 kHz (valores de i16 sin normalizar) y añade un
+    /// embedding a la ventana deslizante.
+    pub fn push(&mut self, chunk: &[f32]) -> Result<(), String> {
         debug_assert_eq!(chunk.len(), CHUNK);
         // 1) Espectrograma mel: 1760 muestras -> 8 frames de 32 bandas.
         self.audio.copy_within(CHUNK.., 0);
@@ -125,9 +147,49 @@ impl Detector {
         self.emb_buf.copy_within(EMB_DIM.., 0);
         let keep = self.emb_buf.len() - EMB_DIM;
         self.emb_buf[keep..].copy_from_slice(&emb[..EMB_DIM]);
+        Ok(())
+    }
+
+    /// El embedding que acaba de calcular `push`.
+    pub fn latest(&self) -> &[f32] {
+        &self.emb_buf[self.emb_buf.len() - EMB_DIM..]
+    }
+}
+
+impl Detector {
+    /// Usa `custom_wakeword.bin` si existe y es válido; si no, `poro_clipea_eso.onnx`.
+    pub fn new(paths: &Paths) -> Result<Self, String> {
+        let features = Features::new(paths)?;
+        let custom = paths.custom_model();
+        if custom.exists() {
+            match custom::LinearModel::load(&custom) {
+                Ok(model) => return Ok(Self { features, classifier: Classifier::Linear(model) }),
+                Err(e) => tracing::warn!("voz: {e}; se usa la frase por defecto"),
+            }
+        }
+        let wake = load(&paths.model_dir, "poro_clipea_eso.onnx")?;
+        Ok(Self { features, classifier: Classifier::Onnx(wake) })
+    }
+
+    /// Vuelve al estado inicial, como al arrancar.
+    pub fn reset(&mut self) {
+        self.features.reset();
+    }
+
+    /// `true` si detecta la frase personalizada del usuario.
+    pub fn is_custom(&self) -> bool {
+        matches!(self.classifier, Classifier::Linear(_))
+    }
+
+    /// Procesa 80 ms de PCM mono a 16 kHz (valores de i16 sin normalizar) y devuelve la
+    /// probabilidad de la frase.
+    pub fn feed(&mut self, chunk: &[f32]) -> Result<f32, String> {
+        self.features.push(chunk)?;
         // 3) Clasificador: 16 embeddings -> probabilidad.
-        let out = run(&mut self.wake, [1, EMB_FRAMES, EMB_DIM, 0], &self.emb_buf)?;
-        Ok(out[0])
+        match &mut self.classifier {
+            Classifier::Onnx(wake) => Ok(run(wake, [1, EMB_FRAMES, EMB_DIM, 0], &self.features.emb_buf)?[0]),
+            Classifier::Linear(model) => Ok(model.predict(&self.features.emb_buf)),
+        }
     }
 }
 
@@ -183,7 +245,11 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &Arc<dyn Fn()
             return;
         }
     };
-    tracing::info!("voz: escuchando «poro clipea eso»");
+    if detector.is_custom() {
+        tracing::info!("voz: escuchando tu frase personalizada");
+    } else {
+        tracing::info!("voz: escuchando «poro clipea eso»");
+    }
     let mut trigger = Trigger::default();
     let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
     let (mut acc, mut acc_n) = (0i32, 0u8);
@@ -211,7 +277,7 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &Arc<dyn Fn()
             match detector.feed(&block) {
                 Ok(prob) => {
                     if trigger.update(prob, Instant::now()) {
-                        tracing::info!("voz: «poro clipea eso» detectado ({prob:.2})");
+                        tracing::info!("voz: frase detectada ({prob:.2})");
                         on_trigger();
                     }
                 }

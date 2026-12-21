@@ -102,20 +102,23 @@ fn spawn_update_watch(hwnd: HWND) {
     });
 }
 
-/// Hilo que vigila `config.toml`: cuando cambia (la ventana de ajustes guardó) avisa a la
-/// bandeja para que recargue. Así da igual quién abrió los ajustes.
+/// Hilo que vigila `config.toml` y `custom_wakeword.bin`: cuando cambia alguno (la ventana de
+/// ajustes guardó, o el hub entrenó o borró la frase de voz) avisa a la bandeja para que
+/// recargue. Así da igual quién lo cambió.
 fn spawn_config_watch(hwnd: HWND, path: PathBuf) {
     let hwnd = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
+        let custom = clipmachine_voice::Paths::beside_exe().custom_model();
         let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-        let mut last = stamp(&path);
+        let both = || (stamp(&path), stamp(&custom));
+        let mut last = both();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            let now = stamp(&path);
+            let now = both();
             if now != last {
                 // Deja que termine de escribirse antes de leerlo.
                 std::thread::sleep(std::time::Duration::from_millis(400));
-                last = stamp(&path);
+                last = both();
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
                 }
