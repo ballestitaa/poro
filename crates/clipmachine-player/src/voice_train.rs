@@ -7,6 +7,7 @@
 //! `voice_phrases\<nombre>\take1.wav … take8.wav` (16 kHz, mono, 16 bits), `model.bin` (modelo
 //! entrenado con esas tomas) y `voice_phrases\active.txt` con el nombre de la frase activa.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -244,6 +245,8 @@ enum Rec {
     Idle,
     Recording(usize),
     Training(mpsc::Receiver<Result<Report, String>>),
+    /// Grabando una práctica de la frase activa.
+    Practicing,
 }
 
 /// Frase en edición: su nombre y su carpeta (que no existe hasta la primera toma).
@@ -255,6 +258,8 @@ struct Editor {
 enum Screen {
     Home,
     Editor(Editor),
+    /// Práctica de una frase (la activa): grabaciones correctas de más, cuando apetezca.
+    Practice(String),
 }
 
 /// Lo que el usuario pidió en este fotograma; se aplica fuera del dibujo de la ventana.
@@ -273,6 +278,10 @@ enum Act {
     LabelDoubt(usize, bool),
     DiscardDoubt(usize),
     Retrain,
+    Practice(String),
+    RecordPractice,
+    PlayPractice(PathBuf),
+    DeletePractice(PathBuf),
 }
 
 pub struct Modal {
@@ -289,6 +298,9 @@ pub struct Modal {
     doubts: Vec<custom::Doubt>,
     /// Reentrenamiento en marcha con lo aprendido en el uso real.
     retrain: Option<mpsc::Receiver<Result<custom::Retrained, String>>>,
+    /// Puntuación que el modelo daba a cada práctica al grabarla (solo mientras dura la ventana).
+    scores: HashMap<PathBuf, f32>,
+    scoring: Option<mpsc::Receiver<(PathBuf, Result<f32, String>)>>,
 }
 
 impl Modal {
@@ -297,7 +309,7 @@ impl Modal {
         let paths = Paths::beside_exe();
         let phrases = list_phrases(&paths.data_dir);
         let doubts = custom::list_doubts(&paths);
-        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None }
+        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None, scores: HashMap::new(), scoring: None }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -309,6 +321,9 @@ impl Modal {
         self.mic = None;
         self.screen = Screen::Home;
         self.rec = Rec::Idle;
+        if let Some(Ok(mic)) = &self.mic {
+            mic.shared.recording.store(false, Relaxed);
+        }
         self.phrases = list_phrases(&self.paths.data_dir);
     }
 
@@ -370,6 +385,67 @@ impl Modal {
         }
     }
 
+    fn start_practice_take(&mut self) {
+        stop_playing();
+        let Some(Ok(mic)) = &self.mic else { return };
+        if let Ok(mut pcm) = mic.shared.pcm.lock() {
+            let excess = pcm.len().saturating_sub(PREROLL);
+            pcm.drain(..excess);
+        }
+        mic.shared.recording.store(true, Relaxed);
+        self.message = None;
+        self.rec = Rec::Practicing;
+    }
+
+    /// Cierra la práctica en curso, la guarda y pide su puntuación con el modelo actual.
+    fn poll_practice(&mut self) {
+        let (Rec::Practicing, Some(Ok(mic)), Screen::Practice(name)) = (&self.rec, &self.mic, &self.screen) else { return };
+        custom::mark_training(&self.paths);
+        let mut take = {
+            let Ok(pcm) = mic.shared.pcm.lock() else { return };
+            if pcm.len() < PREROLL + SPEAK {
+                return;
+            }
+            pcm.clone()
+        };
+        mic.shared.recording.store(false, Relaxed);
+        take.truncate(PREROLL + SPEAK);
+        let dir = self.dir(name);
+        self.rec = Rec::Idle;
+        if !custom::has_voice(&take) {
+            self.message = Some(("No te he oído. Acércate al micrófono y repítelo.".into(), true));
+            return;
+        }
+        match custom::save_practice(&dir, &take) {
+            Ok(file) => {
+                let paths = self.paths.clone();
+                let (tx, rx) = mpsc::channel();
+                let _ = std::thread::Builder::new().name("voice-score".into()).spawn(move || {
+                    let score = custom::score(&paths, &dir.join("model.bin"), &take);
+                    let _ = tx.send((file, score));
+                });
+                self.scoring = Some(rx);
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
+    }
+
+    fn poll_score(&mut self) {
+        let Some(rx) = &self.scoring else { return };
+        match rx.try_recv() {
+            Ok((file, Ok(score))) => {
+                self.scores.insert(file, score);
+                self.scoring = None;
+            }
+            Ok((_, Err(e))) => {
+                self.message = Some((format!("Guardada, pero no se pudo puntuar: {e}"), true));
+                self.scoring = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.scoring = None,
+        }
+    }
+
     fn save(&mut self) {
         let Screen::Editor(editor) = &self.screen else { return };
         let name = clean_name(&editor.name);
@@ -383,10 +459,9 @@ impl Modal {
             }
         };
         let (paths, out) = (self.paths.clone(), dir.join("model.bin"));
-        let extra = custom::phrase_positives(&paths, &name);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("voice-train".into()).spawn(move || {
-            let _ = tx.send(custom::train_with_extra(&paths, &takes, Some(&extra), &out));
+            let _ = tx.send(custom::train_with_extra(&paths, &takes, Some(&dir), &out));
         });
         self.message = None;
         self.rec = Rec::Training(rx);
@@ -447,6 +522,20 @@ impl Modal {
                     custom::discard_doubt(d);
                 }
                 self.doubts = custom::list_doubts(&self.paths);
+            }
+            Act::Practice(name) => {
+                self.message = None;
+                self.mic = Some(Mic::open(self.device.as_deref()));
+                self.screen = Screen::Practice(name);
+            }
+            Act::RecordPractice => self.start_practice_take(),
+            Act::PlayPractice(file) => play(&file),
+            Act::DeletePractice(file) => {
+                stop_playing();
+                if let Err(e) = std::fs::remove_file(&file) {
+                    self.message = Some((format!("No se pudo borrar: {e}"), true));
+                }
+                self.scores.remove(&file);
             }
             Act::Retrain => {
                 stop_playing();
@@ -526,6 +615,9 @@ impl Modal {
                         }
                     } else if ui.button("Borrar").clicked() {
                         act = Some(Act::AskDelete(name.clone()));
+                    }
+                    if is_active && ui.button("Practicar").on_hover_text("Graba más veces tu frase para que te reconozca mejor").clicked() {
+                        act = Some(Act::Practice(name.clone()));
                     }
                     if ui.button("Editar").clicked() {
                         act = Some(Act::Edit(name.clone()));
@@ -623,6 +715,80 @@ impl Modal {
         }
     }
 
+    fn practice(&self, ui: &mut egui::Ui, name: &str) -> Option<Act> {
+        let mut act = None;
+        let files = custom::practice_files(&self.dir(name));
+        let busy = !matches!(self.rec, Rec::Idle) || self.retrain.is_some() || self.scoring.is_some();
+        ui.label(RichText::new(format!("Practicar «{name}»")).strong());
+        ui.label(
+            RichText::new("Di tu frase como la dirías jugando: con el juego sonando, rápido, flojo, alto o lejos del micro. Repetirla siempre igual apenas suma.")
+                .color(MUTED)
+                .small(),
+        );
+        ui.add_space(8.0);
+        if let Some(Err(e)) = &self.mic {
+            ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
+        }
+        if matches!(self.rec, Rec::Practicing) {
+            ui.label(RichText::new("● Grabando… di tu frase ahora").color(DANGER).strong());
+            let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
+            ui.add(egui::ProgressBar::new((got.saturating_sub(PREROLL) as f32 / SPEAK as f32).min(1.0)).desired_width(340.0));
+        } else if self.scoring.is_some() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label("Puntuando…");
+            });
+        } else if files.len() < custom::PRACTICE_MAX
+            && ui.add_enabled(!busy, egui::Button::new(RichText::new("Pulsa y di tu frase").strong()).min_size(egui::vec2(320.0, 30.0))).clicked()
+        {
+            act = Some(Act::RecordPractice);
+        }
+        if let Some(Ok(mic)) = &self.mic {
+            ui.add_space(4.0);
+            ui.add(egui::ProgressBar::new((mic.level() / 6000.0).sqrt().min(1.0)).desired_width(340.0).text("nivel del micrófono"));
+        }
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new(format!("{} de {} grabadas. La puntuación es la que te daba antes de aprenderla (1,00 es perfecto).", files.len(), custom::PRACTICE_MAX)).color(MUTED).small());
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            // La más reciente, arriba.
+            for (i, file) in files.iter().enumerate().rev() {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Práctica {}", i + 1));
+                    if let Some(score) = self.scores.get(file) {
+                        ui.label(RichText::new(format!("{score:.2}").replace('.', ",")).color(if *score >= 0.65 { GOOD } else { DANGER }));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(!busy, egui::Button::new("Borrar")).clicked() {
+                            act = Some(Act::DeletePractice(file.clone()));
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("▶ Escuchar")).clicked() {
+                            act = Some(Act::PlayPractice(file.clone()));
+                        }
+                    });
+                });
+            }
+        });
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Volver")).clicked() {
+                act = Some(Act::Back);
+            }
+            if self.retrain.is_some() {
+                ui.add(egui::Spinner::new());
+                ui.label("Aprendiendo…");
+            } else if ui
+                .add_enabled(!busy, egui::Button::new("Aprender"))
+                .on_hover_text("Reentrena tu frase con todo; solo la cambia si sigue reconociendo tus 8 tomas")
+                .clicked()
+            {
+                act = Some(Act::Retrain);
+            }
+        });
+        act
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) -> Option<Act> {
         let mut act = None;
         let Screen::Editor(editor) = &mut self.screen else { return None };
@@ -643,6 +809,8 @@ impl Modal {
             ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
         }
         match &self.rec {
+            // Se graba en su propia pantalla (`Screen::Practice`).
+            Rec::Practicing => {}
             Rec::Recording(i) => {
                 ui.label(RichText::new(format!("● Grabando la toma {}… di tu frase ahora", i + 1)).color(DANGER).strong());
                 let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
@@ -713,13 +881,19 @@ impl Modal {
         self.poll_take();
         self.poll_training();
         self.poll_retrain();
+        self.poll_practice();
+        self.poll_score();
         let mut open = true;
         let mut act = None;
         egui::Window::new("Entrenar frase de voz").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.set_width(440.0);
-            act = match self.screen {
+            act = match &self.screen {
                 Screen::Home => self.home(ui),
                 Screen::Editor(_) => self.editor(ui),
+                Screen::Practice(name) => {
+                    let name = name.clone();
+                    self.practice(ui, &name)
+                }
             };
             if let Some((text, is_error)) = &self.message {
                 ui.add_space(6.0);

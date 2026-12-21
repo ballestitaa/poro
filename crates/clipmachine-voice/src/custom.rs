@@ -257,9 +257,10 @@ pub fn train_to(paths: &Paths, takes: &[Vec<f32>], out: &Path) -> Result<Report,
     train_with_extra(paths, takes, None, out)
 }
 
-/// Como [`train_to`], y además suma los positivos reales de `extra_positives` (ventanas de
-/// clips marcados como correctos y de dudas confirmadas, ver [`phrase_positives`]).
-pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], extra_positives: Option<&Path>, out: &Path) -> Result<Report, String> {
+/// Como [`train_to`], y además suma lo que hay en `phrase_dir`: los positivos reales (clips
+/// marcados como correctos y dudas confirmadas, ver [`phrase_positives`]) y las grabaciones de
+/// práctica (ver [`practice_files`]). `takes_detected` solo cuenta `takes`.
+pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], phrase_dir: Option<&Path>, out: &Path) -> Result<Report, String> {
     let mut features = Features::new(paths)?;
     let mut pos = Vec::new();
     let mut take_ranges = Vec::new();
@@ -268,10 +269,20 @@ pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], extra_positives: Opti
         pos.extend(take_windows(&mut features, take).map_err(|e| format!("toma {}: {e}", i + 1))?);
         take_ranges.push(start..pos.len());
     }
-    if let Some(file) = extra_positives.filter(|f| f.exists()) {
-        if let Ok(extra) = load_negatives(file) {
-            for _ in 0..EXTRA_POSITIVE_REPEAT {
-                pos.extend_from_slice(&extra);
+    if let Some(dir) = phrase_dir {
+        let file = dir.join(POSITIVES_FILE);
+        if file.exists() {
+            if let Ok(extra) = load_negatives(&file) {
+                for _ in 0..EXTRA_POSITIVE_REPEAT {
+                    pos.extend_from_slice(&extra);
+                }
+            }
+        }
+        for file in practice_files(dir) {
+            // Una grabación de práctica dañada no debe impedir entrenar con las demás.
+            match read_wav(&file).and_then(|pcm| take_windows(&mut features, &pcm)) {
+                Ok(windows) => pos.extend(windows),
+                Err(e) => tracing::warn!("voz: práctica {}: {e}", file.display()),
             }
         }
     }
@@ -368,10 +379,60 @@ pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
     append_window(&paths.extra_negatives(), window)
 }
 
+const POSITIVES_FILE: &str = "extra_pos_embeddings.bin";
+
+/// Máximo de grabaciones de práctica por frase.
+pub const PRACTICE_MAX: usize = 50;
+
+/// Las grabaciones de práctica (`practice_<n>.wav`) de la carpeta de una frase, en orden.
+pub fn practice_files(phrase_dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<(u64, PathBuf)> = std::fs::read_dir(phrase_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let n = path.file_name()?.to_str()?.strip_prefix("practice_")?.strip_suffix(".wav")?.parse().ok()?;
+            Some((n, path))
+        })
+        .collect();
+    all.sort();
+    all.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Guarda una grabación de práctica y devuelve su archivo.
+pub fn save_practice(phrase_dir: &Path, pcm: &[f32]) -> Result<PathBuf, String> {
+    if practice_files(phrase_dir).len() >= PRACTICE_MAX {
+        return Err(format!("ya hay {PRACTICE_MAX} prácticas: borra alguna"));
+    }
+    let mut n = unix_now();
+    while phrase_dir.join(format!("practice_{n}.wav")).exists() {
+        n += 1;
+    }
+    let file = phrase_dir.join(format!("practice_{n}.wav"));
+    write_wav(&file, pcm)?;
+    Ok(file)
+}
+
+/// Probabilidad máxima que el modelo de `model_file` da a lo largo de una grabación.
+pub fn score(paths: &Paths, model_file: &Path, pcm: &[f32]) -> Result<f32, String> {
+    let model = LinearModel::load(model_file)?;
+    let mut features = Features::new(paths)?;
+    let mut audio = pcm.to_vec();
+    audio.extend(std::iter::repeat_n(0.0, CHUNK * 12));
+    let mut embeddings = Vec::new();
+    for block in audio.as_chunks::<CHUNK>().0 {
+        features.push(block)?;
+        embeddings.extend_from_slice(features.latest());
+    }
+    let windows = (embeddings.len() / EMB_DIM).saturating_sub(EMB_FRAMES);
+    Ok((WARMUP..=windows).map(|s| model.predict(&embeddings[s * EMB_DIM..(s + EMB_FRAMES) * EMB_DIM])).fold(0.0, f32::max))
+}
+
 /// Archivo con las ventanas positivas reales de una frase (clips marcados como correctos y
 /// dudas confirmadas). Es de cada frase porque lo que es positivo para una no lo es para otra.
 pub fn phrase_positives(paths: &Paths, phrase: &str) -> PathBuf {
-    paths.data_dir.join("voice_phrases").join(phrase).join("extra_pos_embeddings.bin")
+    paths.data_dir.join("voice_phrases").join(phrase).join(POSITIVES_FILE)
 }
 
 /// Añade una ventana positiva real a la frase `phrase`.
@@ -585,7 +646,7 @@ pub fn retrain_phrase(paths: &Paths, phrase: &str, takes: &[Vec<f32>]) -> Result
         (yes, no) = absorb_doubts(paths, &mut features, phrase);
     }
     let tmp = dir.join("model.tmp");
-    let report = train_with_extra(paths, takes, Some(&phrase_positives(paths, phrase)), &tmp)?;
+    let report = train_with_extra(paths, takes, Some(&dir), &tmp)?;
     if !takes_ok(&report) {
         let _ = std::fs::remove_file(&tmp);
         return Ok(Retrained { report, doubts_yes: yes, doubts_no: no, applied: false });
@@ -796,5 +857,21 @@ mod tests {
         assert!(takes_ok(&r(8, 6)));
         assert!(!takes_ok(&r(8, 5)));
         assert!(!takes_ok(&r(8, 0)));
+    }
+
+    #[test]
+    fn practice_recordings_are_listed_in_order_and_capped() {
+        let dir = std::env::temp_dir().join("poro_test_practice");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take1.wav"), b"x").unwrap();
+        let a = save_practice(&dir, &[1.0; 100]).unwrap();
+        let b = save_practice(&dir, &[2.0; 100]).unwrap();
+        assert_eq!(practice_files(&dir), vec![a, b], "las tomas no cuentan como práctica");
+        for _ in 2..PRACTICE_MAX {
+            save_practice(&dir, &[0.0; 10]).unwrap();
+        }
+        assert!(save_practice(&dir, &[0.0; 10]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

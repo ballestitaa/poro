@@ -61,6 +61,8 @@ struct Loaded {
 
 struct ExportState {
     separate: bool,
+    /// Recorte en segundos (inicio, fin); `None` es el clip entero.
+    trim: Option<(f32, f32)>,
     progress: Arc<AtomicU32>,
     result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
     running: bool,
@@ -248,6 +250,7 @@ impl App {
         self.loaded = None;
         self.confirm_delete = false;
         self.export_open = false;
+        self.export.trim = None;
         if let Ok(mut d) = self.discord.lock() {
             *d = DiscordState::Idle;
         }
@@ -414,6 +417,7 @@ impl App {
         let shared = l.shared.clone();
         let gains = l.effective_gains();
         let separate = self.export.separate;
+        let range = self.export.trim.map_or((0, u64::MAX), |(a, b)| ((a * 1e6) as u64, (b * 1e6) as u64));
         let progress = self.export.progress.clone();
         let result = self.export.result.clone();
         progress.store(0, Relaxed);
@@ -425,6 +429,7 @@ impl App {
                 &shared.tracks,
                 &gains,
                 separate,
+                range,
                 &out,
                 &progress,
             )
@@ -487,7 +492,20 @@ fn chip(ui: &mut egui::Ui, text: &str, on: bool, color: Color32, tip: &str) -> b
 }
 
 /// Regla de tiempo alineada con las ondas; clic o arrastre para moverse.
-fn ruler(ui: &mut egui::Ui, duration_us: u64, pos_us: u64, seek: &mut Option<u64>) {
+/// Cambia el inicio o el fin del recorte (en segundos). Nunca dura menos de medio segundo, y
+/// abarcar el clip entero es no recortar.
+fn set_trim(trim: &mut Option<(f32, f32)>, total: f32, start: Option<f32>, end: Option<f32>) {
+    let (mut a, mut b) = trim.unwrap_or((0.0, total));
+    if let Some(t) = start {
+        a = t.clamp(0.0, (b - 0.5).max(0.0));
+    }
+    if let Some(t) = end {
+        b = t.clamp((a + 0.5).min(total), total);
+    }
+    *trim = (a > 0.05 || b < total - 0.05).then_some((a, b));
+}
+
+fn ruler(ui: &mut egui::Ui, duration_us: u64, pos_us: u64, seek: &mut Option<u64>, trim: &mut Option<(f32, f32)>) {
     let width = ui.available_width();
     let (rect, resp) =
         ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::click_and_drag());
@@ -521,11 +539,37 @@ fn ruler(ui: &mut egui::Ui, duration_us: u64, pos_us: u64, seek: &mut Option<u64
             MUTED,
         );
     }
+    // Topes del recorte: se cogen al empezar a arrastrar cerca de ellos; en el resto, se busca.
+    let total = duration_us.max(1) as f32 / 1e6;
+    let (mut start, mut end) = trim.unwrap_or((0.0, total));
+    let at = |t: f32| wave.min.x + wave.width() * (t / total).clamp(0.0, 1.0);
+    let grabbed = resp.id.with("tope");
+    if resp.drag_started() {
+        let near = ui.input(|i| i.pointer.press_origin()).and_then(|p| {
+            let (a, b) = ((p.x - at(start)).abs(), (p.x - at(end)).abs());
+            (a.min(b) <= 9.0).then_some(if a <= b { 1u8 } else { 2 })
+        });
+        ui.data_mut(|d| d.insert_temp(grabbed, near.unwrap_or(0)));
+    }
     if resp.dragged() || resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
             let f = ((p.x - wave.min.x) / wave.width()).clamp(0.0, 1.0);
-            *seek = Some((f64::from(f) * duration_us as f64) as u64);
+            let handle = if resp.clicked() { 0 } else { ui.data(|d| d.get_temp::<u8>(grabbed)).unwrap_or(0) };
+            match handle {
+                1 => set_trim(trim, total, Some(f * total), None),
+                2 => set_trim(trim, total, None, Some(f * total)),
+                _ => *seek = Some((f64::from(f) * duration_us as f64) as u64),
+            }
+            (start, end) = trim.unwrap_or((0.0, total));
         }
+    }
+    if trim.is_some() {
+        for (a, b) in [(wave.min.x, at(start)), (at(end), wave.max.x)] {
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(a, rect.min.y), egui::pos2(b.max(a), rect.max.y)), 0.0, Color32::from_black_alpha(170));
+        }
+    }
+    for x in [at(start), at(end)] {
+        painter.rect_filled(egui::Rect::from_center_size(egui::pos2(x, rect.center().y), egui::vec2(5.0, rect.height())), 2.0, STAR);
     }
     let f = pos_us as f32 / duration_us.max(1) as f32;
     let x = wave.min.x + wave.width() * f.clamp(0.0, 1.0);
@@ -1626,7 +1670,24 @@ impl App {
                     });
                 });
                 ui.add_space(8.0);
-                ruler(ui, l.duration_us, l.shared.position_us(), &mut seek_to);
+                let total = l.duration_us as f32 / 1e6;
+                ui.horizontal(|ui| {
+                    let now = l.shared.position_us() as f32 / 1e6;
+                    ui.label(RichText::new("Recorte").color(MUTED).small());
+                    if ui.button("Empezar aquí").on_hover_text("Tecla I").clicked() {
+                        set_trim(&mut self.export.trim, total, Some(now), None);
+                    }
+                    if ui.button("Acabar aquí").on_hover_text("Tecla O").clicked() {
+                        set_trim(&mut self.export.trim, total, None, Some(now));
+                    }
+                    if let Some((a, b)) = self.export.trim {
+                        if ui.button("Quitar").clicked() {
+                            self.export.trim = None;
+                        }
+                        ui.label(RichText::new(format!("{a:.1} s – {b:.1} s ({:.1} s)", b - a)).color(STAR).small());
+                    }
+                });
+                ruler(ui, l.duration_us, l.shared.position_us(), &mut seek_to, &mut self.export.trim);
                 // Con la ventana baja las pistas ceden altura al vídeo (como mucho un cuarto de la ventana).
                 let visible = ((l.names.len().min(4) as f32) * (LANE_H + 5.0)).min(ctx.screen_rect().height() * 0.25);
                 egui::ScrollArea::vertical()
@@ -1946,9 +2007,15 @@ impl App {
             self.export.running = false;
         }
         egui::Window::new("Exportar copia").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label("Guarda un clip nuevo con los volúmenes, silencios y solos de ahora. El vídeo no se recodifica y el original no se toca.");
-            ui.checkbox(&mut self.export.separate, "Incluir también las pistas separadas (con su volumen)");
-            ui.label(RichText::new("La primera pista siempre es «Mezcla»: lo que oyes aquí.").color(MUTED).small());
+            ui.label("Guarda un clip nuevo con el recorte y los volúmenes, silencios y solos de ahora. El vídeo no se recodifica y el original no se toca.");
+            if let (Some(l), Some((start, end))) = (&self.loaded, self.export.trim) {
+                let (_, origin) = export::cut_range(&l.clip.video, (start * 1e6) as u64, (end * 1e6) as u64);
+                let real = origin as f32 / 1e6;
+                ui.label(RichText::new(format!("Recorte: de {real:.1} s a {end:.1} s ({:.1} s).", end - real)).strong());
+                ui.label(RichText::new("El inicio retrocede al segundo completo anterior para no recodificar.").color(MUTED).small());
+            } else {
+                ui.label(RichText::new("Se exporta el clip entero. Para recortar, arrastra los topes amarillos de la línea de tiempo.").color(MUTED).small());
+            }
             ui.add_space(6.0);
             if self.export.running {
                 ui.add(egui::ProgressBar::new(self.export.progress.load(Relaxed) as f32 / 100.0).show_percentage());
@@ -2092,6 +2159,14 @@ impl eframe::App for App {
                 l.shared.advance_us(dt);
             }
             l.last_tick = std::time::Instant::now();
+            // Al reproducir un recorte se para al llegar a su final y vuelve al principio.
+            if let Some((a, b)) = self.export.trim {
+                let (pos, end) = (l.shared.position_us(), (b * 1e6) as u64);
+                if l.playing && pos >= end && pos < end + 300_000 {
+                    l.set_playing(false);
+                    l.seek((a * 1e6) as u64);
+                }
+            }
             if l.playing && l.shared.finished() {
                 l.playing = false;
                 l.video.send(Cmd::Play(false));
@@ -2120,6 +2195,13 @@ impl eframe::App for App {
                 if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                     let p = !l.playing;
                     l.set_playing(p);
+                }
+                let (total, now) = (l.duration_us as f32 / 1e6, l.shared.position_us() as f32 / 1e6);
+                if ctx.input(|i| i.key_pressed(egui::Key::I)) {
+                    set_trim(&mut self.export.trim, total, Some(now), None);
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::O)) {
+                    set_trim(&mut self.export.trim, total, None, Some(now));
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
                     let t = l.shared.position_us() + 5_000_000;
@@ -2253,6 +2335,7 @@ fn main() -> eframe::Result {
                 export_open: false,
                 export: ExportState {
                     separate: true,
+                    trim: None,
                     progress: Arc::new(AtomicU32::new(0)),
                     result: Arc::new(Mutex::new(None)),
                     running: false,

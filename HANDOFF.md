@@ -303,3 +303,11 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Comprobado**: tests unitarios del vigilante de dudas, de los archivos de dudas (guardar, listar, responder, caducar), de los positivos por frase y del umbral de tomas; prueba real ignorada `retrain_keeps_recognizing_the_takes` sobre una copia de tus datos (tus 8 tomas reales, 18 falsos positivos y dos dudas de prueba): 8/8 tomas reconocidas, el detector en directo dispara con 8/8 y 0 % de falsos positivos en los negativos base.
 - **Sin verificar**: que con tu voz en partida acierte más (hay que usarlo unos días), que el umbral de duda (0,3) guarde una cantidad razonable (si son demasiadas, subirlo; si son pocas, bajarlo: `DOUBT_MIN_PROB` en `custom.rs`), los botones nuevos con clics reales, la lista de dudas con una bandeja 2.4 grabando de verdad y el reentrenado tras «Fue correcto» con un clip real.
 
+## Versión 2.4.1: practicar la frase y recortar clips
+
+- **Practicar** (ventana «Entrenar frase de voz», solo en la frase activa): grabaciones correctas de más, hasta 50, guardadas en `voice_phrases\<frase>\practice_<n>.wav`. Cada una enseña la probabilidad máxima que le daba el modelo antes de aprenderla (`custom::score`), se puede escuchar y borrar. «Aprender» reentrena; `takes_detected` sigue contando solo las 8 tomas. «Guardar y activar» y el reentrenado desde clips también las suman.
+- **Recortar**: topes amarillos arrastrables en la línea de tiempo del editor, botones «Empezar aquí» / «Acabar aquí» (teclas I / O) y «Quitar». Reproducir se para al final del recorte. «Exportar copia» saca solo ese trozo con los volúmenes, silencios y solos puestos. El vídeo no se recodifica, así que el inicio retrocede al fotograma clave anterior (hasta 1 s). El recorte se olvida al cambiar de clip y el original no se toca.
+- Sensibilidad: la queja de «se degrada» del 21-12 era el umbral en 0,75; con 0,65 volvió a ir bien.
+- **Comprobado**: tests del recorte (fotograma clave, audio) y de las prácticas, y exportación real recortada de un clip (vídeo y audio de la misma duración).
+- **Sin verificar**: la práctica con el micrófono real en el hub, los botones y topes nuevos con ratón y teclado, y que más prácticas mejoren la detección en partida.
+
