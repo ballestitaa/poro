@@ -55,3 +55,7 @@ Sube la versión, compila, genera `dist\Poro-Setup-1.2.2.exe`, hace commit, etiq
 ## Licencias de terceros
 
 ONNX Runtime (MIT) y openWakeWord (Apache 2.0; modelos base `melspectrogram` y `embedding_model`) se distribuyen con sus licencias. El clasificador `poro_clipea_eso.onnx` está entrenado para este proyecto.
+
+## Actualizaciones
+
+Poro comprueba en GitHub si hay una versión nueva al abrir el hub y cada 6 horas (la bandeja avisa con un globo). Si la hay, el hub muestra una franja con el botón «Actualizar ahora», que descarga el instalador, verifica su huella SHA-256 y actualiza conservando tus ajustes.

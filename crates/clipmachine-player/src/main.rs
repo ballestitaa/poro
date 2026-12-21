@@ -71,6 +71,33 @@ enum Page {
     Detail,
 }
 
+/// Estado de la búsqueda de actualizaciones (la hace un hilo; el hub solo lo pinta).
+enum UpdateState {
+    None,
+    Available(clipmachine_core::update::Release),
+    Installing,
+    Failed(String),
+}
+
+/// Mira en GitHub si hay una release nueva al abrir el hub y luego cada 6 horas.
+fn spawn_update_check(state: Arc<Mutex<UpdateState>>, ctx: egui::Context) {
+    let _ = std::thread::Builder::new()
+        .name("update-check".into())
+        .spawn(move || loop {
+            if let Some(r) = clipmachine_core::update::latest() {
+                if clipmachine_core::update::is_newer(env!("CARGO_PKG_VERSION"), &r.version) {
+                    if let Ok(mut st) = state.lock() {
+                        if matches!(*st, UpdateState::None) {
+                            *st = UpdateState::Available(r);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+        });
+}
+
 /// Lo que muestra la barra superior sobre la grabación.
 struct Status {
     tray_running: bool,
@@ -98,6 +125,7 @@ struct App {
     status: Status,
     settings_child: Option<std::process::Child>,
     logo: egui::TextureHandle,
+    update: Arc<Mutex<UpdateState>>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
     view: (Page, Option<String>),
     view_since: std::time::Instant,
@@ -1029,6 +1057,104 @@ impl App {
         }
     }
 
+    /// Franja bajo la barra superior cuando hay una versión nueva: un botón la instala.
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        let mut install: Option<clipmachine_core::update::Release> = None;
+        let mut dismiss = false;
+        {
+            let Ok(st) = self.update.lock() else { return };
+            if matches!(*st, UpdateState::None) {
+                return;
+            }
+            let t = anim(ctx, "update-banner", true, 0.35);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            egui::TopBottomPanel::top("update")
+                .frame(
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(egui::Margin::symmetric(16, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_opacity(t);
+                    ui.horizontal(|ui| {
+                        ui.label(icon(ic::EXPORT, 16.0, ACCENT));
+                        match &*st {
+                            UpdateState::Available(r) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Hay una versión nueva de Poro: {} (tienes la {}).",
+                                        r.version,
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .size(14.0)
+                                    .color(TEXT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(ui, "", "Actualizar ahora", 150.0, Kind::Primary)
+                                            .clicked()
+                                        {
+                                            install = Some(r.clone());
+                                        }
+                                        if action_button(ui, "", "Luego", 80.0, Kind::Normal).clicked() {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            }
+                            UpdateState::Installing => {
+                                ui.label(
+                                    RichText::new("Descargando la actualización… Poro se cerrará y se abrirá solo.")
+                                        .size(14.0)
+                                        .color(TEXT),
+                                );
+                                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                            }
+                            UpdateState::Failed(e) => {
+                                ui.label(
+                                    RichText::new(format!("No se pudo actualizar: {e}"))
+                                        .size(14.0)
+                                        .color(DANGER),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if action_button(ui, "", "Cerrar", 80.0, Kind::Normal).clicked() {
+                                            dismiss = true;
+                                        }
+                                    },
+                                );
+                            }
+                            UpdateState::None => {}
+                        }
+                    });
+                });
+        }
+        if dismiss {
+            if let Ok(mut st) = self.update.lock() {
+                *st = UpdateState::None;
+            }
+        }
+        if let Some(r) = install {
+            if let Ok(mut st) = self.update.lock() {
+                *st = UpdateState::Installing;
+            }
+            let state = self.update.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = clipmachine_core::update::download_and_install(&r) {
+                    if let Ok(mut st) = state.lock() {
+                        *st = UpdateState::Failed(e);
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+    }
+
     /// Barra estrecha de iconos de la izquierda.
     fn rail(&mut self, ctx: &egui::Context) {
         let mut nav: Option<Page> = None;
@@ -1840,6 +1966,7 @@ impl eframe::App for App {
         }
 
         self.top_bar(ctx);
+        self.update_banner(ctx);
         self.rail(ctx);
         match self.page {
             Page::Detail => self.detail_page(ctx),
@@ -1925,6 +2052,8 @@ fn main() -> eframe::Result {
             let mut lib =
                 Library::new(clips_dir(&dir), &dir, move || repaint_ctx.request_repaint());
             lib.rescan();
+            let update_state = Arc::new(Mutex::new(UpdateState::None));
+            spawn_update_check(update_state.clone(), cc.egui_ctx.clone());
             let mut app = App {
                 exe_dir: dir,
                 lib,
@@ -1954,6 +2083,7 @@ fn main() -> eframe::Result {
                 },
                 settings_child: None,
                 logo: logo_texture(&cc.egui_ctx),
+                update: update_state,
                 view: (Page::Library, None),
                 view_since: std::time::Instant::now(),
                 fade: 1.0,

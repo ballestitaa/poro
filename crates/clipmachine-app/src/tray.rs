@@ -39,6 +39,10 @@ const ID_EDITOR: usize = 8;
 /// `config.toml` cambió en disco (lo guardó la ventana de ajustes, abierta desde aquí o desde el hub).
 const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
 
+/// Hay una release más nueva en GitHub (la versión queda en `NEW_VERSION`).
+const WM_UPDATE_FOUND: u32 = WM_APP + 6;
+static NEW_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const HOTKEY_ID: i32 = 1;
 
@@ -70,6 +74,30 @@ fn spawn_memory_trim() {
         std::thread::sleep(std::time::Duration::from_secs(15));
         unsafe {
             let _ = EmptyWorkingSet(GetCurrentProcess());
+        }
+    });
+}
+
+/// Hilo que mira en GitHub si hay una versión nueva: al arrancar (con un minuto de margen) y
+/// luego cada 6 horas. Avisa una sola vez por versión; la actualización se hace desde el hub.
+fn spawn_update_watch(hwnd: HWND) {
+    let hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("update-watch".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        let mut told = String::new();
+        loop {
+            if let Some(r) = clipmachine_core::update::latest() {
+                if clipmachine_core::update::is_newer(env!("CARGO_PKG_VERSION"), &r.version) && r.version != told {
+                    told.clone_from(&r.version);
+                    if let Ok(mut v) = NEW_VERSION.lock() {
+                        *v = Some(r.version);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_UPDATE_FOUND, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
         }
     });
 }
@@ -457,6 +485,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.reload();
             LRESULT(0)
         }
+        WM_UPDATE_FOUND => {
+            let v = NEW_VERSION.lock().ok().and_then(|v| v.clone()).unwrap_or_default();
+            app.notify(&format!("Hay una versión nueva de Poro ({v}). Ábrela desde el hub y pulsa «Actualizar»."), false);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             app.save_clip("hotkey");
             LRESULT(0)
@@ -591,6 +624,7 @@ fn main() {
         app.add_icon();
         register_shell_verb();
         spawn_config_watch(hwnd, app.config_path.clone());
+        spawn_update_watch(hwnd);
         app.register_hotkey();
         app.start_recording();
         tracing::info!("Poro iniciado ({})", app.config_path.display());

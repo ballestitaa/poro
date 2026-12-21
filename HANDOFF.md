@@ -235,3 +235,11 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 ## Versión 2.0.0
 
 - Mismo contenido que la 1.5.0 (logo del poro, acento blanco, animaciones, voz con openWakeWord); el usuario decidió numerarla como 2.0.0 para marcar el rediseño completo. La 1.5.0 queda publicada en GitHub como paso intermedio.
+
+## Versión 2.1.0: avisos de actualización
+
+- `clipmachine-core/src/update.rs`: consulta `api.github.com/repos/ballestitaa/poro/releases/latest` con `curl.exe` (incluido en Windows 10/11, sin ventana; no se añade ninguna librería de red). Saca la versión y el instalador `Poro-Setup-X.Y.Z.exe` (solo se acepta una dirección bajo `github.com/ballestitaa/poro/releases/download/`). No se envía ningún dato del usuario.
+- **Hub**: al abrirse y cada 6 horas comprueba si hay una versión posterior. Si la hay, sale una franja bajo la barra superior con «Actualizar ahora» y «Luego». «Actualizar ahora» descarga el instalador a la carpeta temporal, comprueba su SHA-256 con `certutil` contra la huella que publica GitHub (si no coincide, lo descarta) y lo ejecuta con `--silent`: cierra Poro, actualiza conservando los ajustes y lo vuelve a abrir.
+- **Bandeja**: a la hora de arrancar y cada 6 horas hace la misma comprobación y, si hay versión nueva, muestra un globo una sola vez por versión (la actualización se hace desde el hub).
+- No es una actualización totalmente automática a propósito: instalar sin que el usuario lo pida cierra Poro y podría cortar una grabación.
+- Probado: lectura de la release real de GitHub y comparación de la huella con `certutil`; tests unitarios del análisis y de la comparación de versiones. **Sin verificar**: el flujo completo «Actualizar ahora» (hace falta una release posterior a la instalada) y el globo de la bandeja. La versión 2.0.0 instalada no trae el comprobador: la 2.1.0 hay que instalarla a mano una vez.

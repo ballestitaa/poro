@@ -1,5 +1,7 @@
 //! Tipos comunes: reloj QPC, paquetes codificados, snapshot y configuración.
 
+pub mod update;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
