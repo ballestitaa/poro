@@ -1,0 +1,50 @@
+# Poro: toda la configuración está en este archivo.
+# Tras editarlo, usa "Recargar config" en el icono de la bandeja (o reinicia la app).
+
+# --- General -----------------------------------------------------------------
+output_dir = "@OUTPUT_DIR@"   # carpeta donde se guardan los clips
+clip_seconds = 30             # segundos hacia atrás que incluye cada clip
+buffer_seconds = 35           # memoria de vídeo guardada en RAM (>= clip_seconds); más segundos = más RAM
+hotkey = "F9"                 # atajo global: F1..F24, A-Z, 0-9, con Ctrl+/Alt+/Shift+/Win+
+popup = true                  # tarjeta de aviso al guardar un clip (clic: abre el editor)
+sound = true                  # sonido al guardar un clip
+monitor = 0                   # índice entre los monitores de la GPU NVIDIA
+stretch = "force_fill"        # "force_fill" (estira) o "letterbox" (barras negras)
+
+# --- Pistas de audio (se muxean en este orden, máximo 8) ----------------------
+# Vacío: se graba solo vídeo. Añádelas desde Ajustes (icono de la bandeja) o aquí, p. ej.:
+#   tracks = [
+#     { name = "Sistema",   kind = "system" },
+#     { name = "Microfono", kind = "microphone" },
+#     { name = "Discord",   kind = "process", process = "Discord.exe" },
+#     { name = "Juego",     kind = "game" },
+#   ]
+# kind = "system" | "microphone" | "process" | "game". "game" detecta solo el juego en primer
+# plano (pantalla completa o en una carpeta de Steam/Epic/Riot...) y graba solo su audio.
+tracks = []
+
+# --- Vídeo (se graba tal cual lo ves, también con la pantalla estirada)  -------------------------------------------------------------------
+[video]
+width = 0                     # 0 y 0 = como tu pantalla
+height = 0
+fps = 60
+bitrate_bps = 24000000
+
+# --- Color -------------------------------------------------------------------
+# Ajustes manuales opcionales; por defecto no cambian nada. No se lee nada del driver.
+[color]
+# lut_path = "luts/mi_perfil.cube"
+vibrance = 0.0
+saturation = 1.0
+gamma = 1.0
+contrast = 1.0
+brightness = 0.0
+hdr_sdr_white_nits = 200.0
+
+# --- Voz ---------------------------------------------------------------------
+# Usa el audio de la primera pista de micrófono (no abre otro stream). Reconoce español
+# sin conexión; funciona mejor con una frase corta y poco común. Necesita una pista de micrófono.
+[voice]
+enabled = true
+phrase = "graba eso"
+cooldown_seconds = 10

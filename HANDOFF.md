@@ -1,0 +1,202 @@
+# ClipMachine — Estado del Proyecto y Handoff
+
+> Documento vivo para retomar el desarrollo en próximas sesiones o transferir contexto a otro agente sin pérdida de decisiones.
+
+---
+
+## 1. Qué Debe Leer Primero el Próximo Agente
+
+Leer en este orden estricto antes de escribir código:
+1. [`ARCHITECTURE.md`](ARCHITECTURE.md) — Stack, diagrama de flujo, hilos, colas SPSC, estructura del ring buffer, contratos de módulos y mitigación de trampas de Windows.
+2. [`DECISIONS.md`](DECISIONS.md) — ADRs con las justificaciones técnicas y alternativas descartadas.
+3. Este archivo (`HANDOFF.md`) — Estado actual y próximo hito concreto.
+
+---
+
+## 2. Estado Actual del Proyecto
+
+- **Fase actual**: Fases 1, 2 y 3 completadas, y la app de uso diario (trigger de voz simple + hotkey + bandeja + `config.toml` único) hecha en una versión mínima que sustituye a la Fase 4 original (sin ONNX). Siguiente: **Fase 5 (perfilado y pulido)**; ver 2.7 para lo que queda de voz.
+- **Stack**: Rust, workspace en `crates/`, FFI aislada en `clipmachine-nvenc`.
+- **Entorno verificado**: RTX 4060, driver 616.92, Rust 1.100 MSVC, monitor 2560x1440@144 Hz.
+- **Estado de compilación**: `cargo build --release`, `cargo test --release` (~45 tests, más 1 `#[ignore]` de medición) y `cargo clippy --all-targets` limpios.
+
+### 2.1 Qué existe
+
+| Crate | Contenido |
+| :--- | :--- |
+| `clipmachine-core` | `now_us()` (QPC), paquetes, `ClipSnapshot` (con `audio: Vec<AudioClipTrack>`), `Config` (TOML, `load`/`save` atómico, `validate`), **`TrackConfig`/`TrackKind`/`default_tracks()`**, `MmcssBoost` (prioridad + MMCSS con revert al soltar). |
+| `clipmachine-capture` | Sin cambios: DDA, `ComputeProcessor` (shader fusionado, LUT, HDR), parser `.cube`. |
+| `clipmachine-nvenc` | Sin cambios: NVENC H.264 asíncrono zero-copy. |
+| `clipmachine-audio` (nuevo) | `spawn_track(cfg, producer, stats) -> TrackHandle`: un hilo por pista. `Timeline` (reloj de muestras anclado a QPC), `AacEncoder`/`AacSink` (MFT AAC-LC 48 kHz estéreo 192 kbps), `wasapi::Capture` (endpoint, loopback y Application Loopback por proceso), `find_root(exe)`. |
+| `clipmachine-buffer` | `ReplayRingBuffer` con una cola de audio por pista (`add_track`, `remove_track`, `push_audio(nombre, paquete)`), recorte contra el primer IDR y tope de memoria. |
+| `clipmachine-muxer` | `Mp4Muxer`: vídeo H.264 (90 kHz) + N pistas AAC-LC (48 kHz, `mp4a`/`esds`, nombre de la pista como `handler_name`), edit list para el inicio de cada pista. Omite pistas vacías o solo-silencio. `ClipMetadata.audio_tracks` dice cuáles entraron. |
+| `clipmachine-ui` (nuevo) | Binario `clipmachine-settings`: ventana de ajustes con egui/eframe (+ `rfd` para elegir carpeta). Proceso aparte que lanza la bandeja; lee y escribe `config.toml`; sale con código 10 si guardó. |
+| `clipmachine-voice` (nuevo) | Trigger de voz con SAPI 5 de Windows: `spawn(frase, cooldown, tap, callback)`. `Gate` (48 kHz estéreo -> 16 kHz mono + puerta de energía) y `Recognizer` (stream COM propio). |
+| `clipmachine-app` | **Binario `clipmachine-tray` = la app de uso diario (ver 2.7)**. `Recorder`: `start`, **`start_with_voice`**, `dump_clip`, **`list_tracks`, `add_track`, `remove_track`, `config`, `save_config_to`**, `stats`, `stop`. Hilos: `video-capture-encode`, `buffer-coordinator`, `mp4-muxer`, y uno `audio-<nombre>` por pista. Binario `clipmachine` = harness. |
+
+### 2.2 Audio: cómo funciona
+
+- **Pistas = lista en `Config.tracks`**, sin reglas cruzadas (cada pista captura lo suyo; el loopback del sistema incluye todo el sistema, también Discord/Spotify; la exclusión se haría quitando esa pista o más adelante si hace falta). Por defecto: `Sistema` (loopback), `Discord` (`Discord.exe`), `Musica` (`Spotify.exe`), `Microfono`. Máximo 8, nombres únicos sin distinguir mayúsculas. Sin la clave `tracks` en el TOML salen las cuatro; `tracks = []` = sin audio.
+- **API de pistas en caliente** (para la futura UI): `Recorder::list_tracks()`, `add_track(TrackConfig)`, `remove_track(nombre)`. Si se llamó antes a `save_config_to(path)`, cada cambio reescribe el TOML (atómico).
+- **App objetivo cerrada**: no falla. La pista espera (reintenta cada 2 s) y mantiene su línea de tiempo con silencio; cuando aparece el proceso empieza a capturar sola. Si el proceso se cierra o cambia, vuelve a esperar. Con el audio de una pista en silencio (pico <= 4/32768) durante todo el clip, la pista **no se escribe** en el MP4.
+- **Application Loopback**: `ActivateAudioInterfaceAsync("VAD\\Process_Loopback")` con `PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE` sobre el proceso raíz (el más antiguo del mismo exe cuyo padre no es del mismo exe). Windows 10 2004+. Sin cables virtuales ni drivers.
+- **Formato**: todas las pistas se piden a WASAPI como PCM 16 bit, 48 kHz, estéreo con `AUTOCONVERTPCM` (Windows convierte/remuestrea). Mic mono se duplica a estéreo.
+- **Sincronización**: el contador de muestras manda; QPC corrige. Anclaje = QPC del arranque del hilo, PTS del paquete k = ancla + k*1024/48000. Error > 30 ms: se inserta silencio o se descartan muestras (resync). Error sostenido > 3 ms (EMA): se duplica/descarta como mucho el 0.5 % de cada buffer (slip). Al abrir una fuente nueva se alinea de golpe (tolerancia 1.5 ms). Sin datos > 40 ms se rellena silencio para que la pista no se retrase.
+- **Cola y memoria**: `rtrb` de 256 paquetes (~5 s) por pista, si se llena se descarta el paquete nuevo y se cuenta (`audio_dropped`). En el ring buffer el audio se recorta al primer IDR (o a la ventana máxima si no hay vídeo): memoria acotada, ~192 kbps por pista.
+- **Retardo del codificador**: medido con un impulso (`cargo test -p clipmachine-audio --test aac dump_impulse_as_adts -- --ignored`, con `CLIPMACHINE_AAC_OUT=ruta.aac`, y decodificando con ffmpeg): **0 muestras** netas, así que `AAC_PRIMING = 0` en el muxer.
+
+### 2.7 App de uso diario (`clipmachine-tray` + `clipmachine-settings`)
+
+- **Ajustes (HUD)**: `clipmachine-settings.exe` (debe estar junto a `clipmachine-tray.exe`) es una ventana egui oscura con tarjetas: carpeta (con selector), duración del clip, memoria de grabación (con RAM estimada), atajo (se captura pulsando la combinación), voz, resolución/FPS/calidad/monitor con desplegables, pistas de audio (reordenar, quitar, añadir eligiendo entre las apps abiertas) y un interruptor de color. Al guardar escribe `config.toml` (sin los comentarios de la plantilla) y sale con código 10; la bandeja lo detecta y recarga. Mientras está abierta ocupa ~100 MB; cerrada, nada. Los ajustes sin control en la ventana (LUT, gamma, contraste, `stretch`) siguen en el TOML.
+- **Grabar tal cual se ve**: el TOML por defecto usa resolución nativa (`width = height = 0`) y `stretch = "force_fill"` (una fuente 4:3 estirada por el driver se estira también en el clip). Se eliminó toda lectura del driver NVIDIA (había un módulo NVAPI que convertía la vibrance digital en saturación; se retiró por decisión del usuario). El color queda solo como parámetros manuales opcionales en `[color]` (`vibrance`, `saturation`, `lut_path`, etc., por defecto sin cambio). Aviso: DDA captura antes de que el driver aplique la vibrance digital, así que un clip puede salir menos saturado que la pantalla; si importa, se corrige a mano con `saturation` o una LUT.
+
+Arranque: `target\release\clipmachine-tray.exe` (sin consola; una sola instancia). Todo se configura en **`config.toml` junto al `.exe`**; si no existe se crea desde [`config.template.toml`](config.template.toml) (embebida en el binario). Un argumento opcional da otra ruta. El log es `clipmachine.log` junto al `config.toml` (se trunca a 1 MB).
+
+- **Config único** (`clipmachine_core::Config`, `deny_unknown_fields`): `output_dir`, `clip_seconds`, `buffer_seconds`, `hotkey`, `monitor`, `stretch`, `[video]` (incluye `fps`), `[color]` (LUT y vibrance), `[voice]` (`enabled`, `phrase`, `cooldown_seconds`) y `[[tracks]]`. Los clips se llaman `clip_AAAA-MM-DD_HH-MM-SS.mp4`.
+- **Bandeja** (Win32 puro, ventana oculta + `Shell_NotifyIconW`, icono dibujado en código; doble clic = Ajustes): Ajustes, Guardar clip ahora, Abrir carpeta de clips, Pausar/Reanudar, Abrir config.toml (Bloc de notas), Recargar config, Salir. Los avisos son globos de la bandeja. **Pausar = parar el `Recorder` entero** (se descarta el buffer; sin CPU/GPU, ~60 MB). **Recargar** lee el TOML y reinicia el `Recorder`; si el TOML es inválido se avisa y se mantiene la configuración anterior.
+- **Hotkey**: `RegisterHotKey` con `MOD_NOREPEAT` (`F9` por defecto; admite `Ctrl+Shift+F9`, etc.; parser en `core::parse_hotkey`). Si el atajo está ocupado, aviso en bandeja.
+- **Voz**: reutiliza la pista de micrófono: `AacSink` copia su PCM a una cola `rtrb` (`spawn_track_tapped`, se descarta si está llena) y el hilo `voice-trigger` (prioridad BELOW_NORMAL) lo baja a 16 kHz mono. Una puerta de energía solo deja pasar los tramos con voz (+300 ms previos, +800 ms de cola); mientras nadie habla SAPI no recibe nada y su coste es nulo. SAPI usa un reconocedor en proceso (`SpInprocRecognizer`, `MS-1033-80-DESK` ya instalado) con una gramática de una frase más ~14 señuelos parecidos ("click that", "flip that"...) para que un reconocedor de una sola frase no acepte cualquier sonido. Se dispara con el texto exacto, confianza >= normal y respetando el cooldown (10 s). Necesita una pista `microphone` en `tracks`; si no hay, se avisa en el log.
+- **Mediciones** (RTX 4060, Ryzen 7 5800X de 16 hilos, 1080p60 a 30 Mbps, 4 pistas, buffer de 60 s): reposo ~17-19 % de **un** núcleo (~1 % del total); RAM ~260 MB de working set / ~325 MB privada (casi todo es el buffer: `buffer_seconds` x `bitrate_bps`); en pausa 6 hilos y ~60 MB. Reparto por hilo: cada pista de audio 2-3 %, captura+encode 3 %, coordinador < 0.2 %, voz < 0.2 %.
+- **Probado**: hotkey real (F9 -> clip de 41 MB en ~1.1 s), pausa/reanudar/recargar válida/recargar inválida/salir mediante mensajes `WM_COMMAND` a la ventana, test de voz con síntesis de Windows (`crates/clipmachine-voice/tests/tts.rs`: la frase dispara 1 vez, otras frases y "click that" no, y el cooldown evita el doble disparo), tests de gate y de `parse_hotkey`.
+- **No probado / pendiente**: la voz **con una persona real hablando al micro** (precisión y falsos positivos por hora); el menú contextual con el ratón (solo los comandos); el arranque con Windows (no hay autostart); post-roll (el clip termina en el instante del disparo); notificación sonora al disparar. SAPI solo reconoce inglés con el reconocedor instalado y su precisión es la de un reconocedor de comandos de escritorio, claramente peor que un KWS neuronal (Sherpa-ONNX). Si el reconocedor en-US no está instalado, el trigger de voz se desactiva con un aviso en el log y lo demás funciona.
+
+### 2.3 Cómo probar
+
+```powershell
+cargo run --release -- --seconds 12 --clip 8 --out clip.mp4                       # las 4 pistas por defecto
+cargo run --release -- --seconds 12 --no-audio --track-process "Juego=game.exe"   # añade una pista en caliente (1 s después de empezar)
+cargo run --release -- --seconds 12 --remove-track Discord                        # quita una en caliente
+cargo run --release -- --cycles 30                                                # fugas
+cargo test --release
+```
+
+`ffprobe -show_entries stream=codec_type,start_time:stream_tags=handler_name clip.mp4` muestra las pistas por nombre.
+
+### 2.4 Resultados medidos
+
+| Escenario | Resultado |
+| :--- | :--- |
+| 1080p60 + 4 pistas, 20 s | 0 drops de vídeo y de cola de audio; tick CPU 0.6/1.1/1.9 ms; MP4 decodifica sin errores; audio arranca a 6-18 ms del vídeo; duraciones de audio = duración del clip (+-0.1 s). |
+| Pistas inactivas (Discord y Spotify abiertos sin reproducir) | Salen a ruido de +-1 LSB (-91 dB) en el loopback: se tratan como silencio y la pista se omite del clip. |
+| Loopback por proceso con sonido real | Probado con un `powershell.exe` reproduciendo un tono que arrancó 3 s después de empezar: la pista esperó, detectó el proceso, grabó el tono y siguió viva cuando el proceso terminó. |
+| Sincronía | Tests de `Timeline` con relojes de dispositivo a +-150 ppm durante 10 min simulados: deriva < 5 ms sin resyncs. En real: ~100 slips por 20 s y por pista. **No se midió sincronía labial A/V extremo a extremo** (ver 2.6). |
+| `dump_clip` con audio | Retorna en 40 µs; escritura ~0.3-1 s; 0 drops durante el volcado. |
+| Fugas (60 ciclos arrancar/parar con 4 pistas) | Handles +1 (planos). Memoria privada **sube en escalones durante los primeros ~40 ciclos (+27 MB) y se aplana** (ciclos 40-60: +0.7 MB); VRAM 0. Parece caché del asignador/MF; no se confirmó con una prueba larga. |
+
+### 2.5 Decisiones de bajo nivel nuevas
+
+ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos errores durante la fase (por si reaparecen): el `PROPVARIANT` de la activación por proceso debe ir en `ManuallyDrop` (su `Drop` libera el blob, que está en la pila: corrupción de heap), y el MFT AAC necesita `SetSampleTime/Duration` en cada entrada o responde `MF_E_NOTACCEPTING`.
+
+### 2.6 Limitaciones conocidas / deuda
+
+- **Sincronía A/V no verificada con un estímulo común** (p. ej. un destello + pitido). Lo medido: retardo del codificador 0, inicio de pistas a 6-18 ms del vídeo y tests de deriva simulada. El objetivo de Fase 3 (< 15 ms) queda por confirmar en la prueba de 45 minutos.
+- **No se hizo la prueba de 45+ min** del hito 3.
+- **Un solo proceso raíz por ejecutable**: si hay varios sin relación (dos instancias independientes de la app) se captura el de PID menor; si el conjunto cambia, la pista se reabre.
+- **Cambio de dispositivo**: no hay `IMMNotificationClient`; cada 2 s se compara el id del dispositivo predeterminado y se reabre si cambió. Auriculares USB desconectados dan error de lectura y reapertura en ~0.5 s.
+- **Sin pista mezclada para Discord** (`mix_audio_track_for_discord`, ADR-007): sigue pendiente; el reproductor de Discord solo reproduce la primera pista de audio.
+- **Sin remuestreo suave**: la deriva se corrige descartando/duplicando muestras (ver 2.2).
+- La pista `Sistema` incluye Discord y Spotify (loopback normal). No hay exclusión.
+- Del vídeo (Fase 1-2) siguen pendientes: WGC de respaldo, HEVC, cursor, probar Alt-Tab/HDR/UAC en vivo, `r_frame_rate` ruidoso en `ffprobe`.
+- Latencia NVENC con audio activo: p99 llegó a 15 ms en una grabación y a 6 ms en otra (el desktop tenía un vídeo reproduciéndose); sin drops. No se aisló la causa.
+
+## 3. Roadmap y Checklist de Siguientes Fases
+
+### Fase 1 — Scaffolding y Core de Captura + NVENC (Zero-Copy) — HECHA
+### Fase 2 — Replay Ring Buffer + Muxer MP4 — HECHA
+(Detalles en el historial de este archivo y en `DECISIONS.md` ADR-008 a ADR-012. Falta solo un disparo interactivo por tecla/CLI: el harness vuelca al final.)
+
+### Fase 3 — Audio WASAPI + Sincronización QPC — HECHA (simplificada)
+- [x] Lista configurable de pistas, `list_tracks` / `add_track` / `remove_track`, persistencia en `config.toml`.
+- [x] WASAPI loopback del sistema, micrófono y Application Loopback por proceso (Discord, Spotify por defecto).
+- [x] AAC-LC por Media Foundation, 48 kHz, una cola SPSC y una cola en el ring buffer por pista.
+- [x] MP4 multipista con nombre por pista; pistas inactivas omitidas.
+- [x] Fuente ausente = espera en silencio, sin error.
+- [ ] Prueba de hito 3: 45+ min y sincronía labial < 15 ms (pendiente de ejecutar).
+- [ ] Pista mezclada para Discord, `IMMNotificationClient`, remuestreo suave (descartados por ahora).
+
+### Fase 4 — Trigger de Voz — HECHA en versión mínima (SAPI), ver 2.7
+- [x] Hilo de baja prioridad con puerta de energía + reconocedor de Windows, cooldown de 10 s y PCM del micro ya capturado (sin segundo stream WASAPI).
+- [ ] Si la precisión real no basta: sustituir `Recognizer` por Silero VAD + Sherpa-ONNX KWS (el resto del hilo, la puerta y la cola `tap` se mantienen; solo cambia `sapi.rs`). Modelos `.onnx` fuera del repositorio (carpeta `models/`).
+- [ ] Post-roll (`Dump.end_us` en `coordinator.rs` ya admite un final distinto de "ahora") y aviso sonoro al disparar.
+- [ ] **Prueba de hito 4**: sesiones reales con Discord activo y teclado mecánico; medir falsos positivos (objetivo 0/hora) y aciertos.
+
+### Fase 5 — Perfilado, Fidelidad Visual y Pulido
+- [ ] Perfilado con **PresentMon / CapFrameX / GPUView / Windows Performance Analyzer (WPA)**:
+  - [ ] Confirmar impacto <= 3% FPS y ausencia de *frame-time spikes* (1% low / 0.1% low).
+  - [ ] Confirmar uso de CPU total < 1–2% en reposo (incluyendo Silero VAD continuo).
+  - [ ] Confirmar memoria RAM estable (sin *leaks* tras horas de ejecución).
+- [ ] Calibración y pruebas de perfiles `.cube` / Vibrance + juegos 4:3 *stretched* (GPU scaling y Display scaling) + juegos con HDR activo.
+- [x] Bandeja, hotkey y recarga de configuración (ver 2.7). Pendiente: autostart con Windows.
+
+---
+
+## 4. Notas para Configuración del Entorno (Cuando se Valide el Stack)
+
+- **NVIDIA Video Codec SDK**: Se requiere únicamente la cabecera `nvEncodeAPI.h` en tiempo de compilación; en tiempo de ejecución se carga dinámicamente `nvEncodeAPI64.dll` desde el driver instalado en Windows.
+- **Modelos ONNX**: Los archivos `.onnx` (Silero VAD v5 y modelo Sherpa-ONNX KWS) no deben commitearse directamente si superan unos pocos MB; gestionar mediante carpeta `models/` (en `.gitignore`) y un script de descarga/verificación SHA256.
+
+### Pista "Juego" (kind = "game") y diagnóstico de voz
+- `TrackKind::Game` captura por Application Loopback el audio del juego en primer plano. `crates/clipmachine-audio/src/process.rs::GameWatcher` consulta cada 2 s la ventana en primer plano: cuenta como juego si ocupa todo el monitor (pantalla completa o sin bordes) o si el ejecutable está en una carpeta de lanzador (Steam, Epic, Riot, GOG, Ubisoft, Xbox). Se excluyen el shell de Windows, navegadores, Discord, Spotify y la propia app. Se mantiene el último juego hasta que se cierra o aparece otro, de modo que alt-tab no lo pierde. Límite conocido: un juego en ventana fuera de esas carpetas no se detecta (usa una pista `process` con su .exe). Sin probar con un juego real en esta sesión.
+- Voz: el reconocedor ahora acepta confianza baja (-1) cuando el texto coincide exactamente, y el log (`clipmachine.log`) registra "sonido detectado en el micro", cada frase oída con su confianza y los reconocimientos fallidos. Si la voz no responde, ese log dice en qué etapa se corta (micro sin señal, no entendido o frase distinta). La prueba con TTS pasa también con voz a ~-24 dB.
+
+### Cursor, ganancia por pista y voz (ronda 3)
+- **Puntero del ratón**: DDA entrega el escritorio sin cursor. `crates/clipmachine-app/src/cursor.rs` copia el frame a una textura BGRA GDI-compatible en VRAM y dibuja el puntero real con `DrawIconEx` antes del compute shader (solo en capturas SDR BGRA8; en HDR no se dibuja). Probado con un test (`pointer_is_drawn_onto_the_frame`, mueve el cursor real) y mirando un clip: sale la mano/flecha. Coste no medido de forma aislada.
+- **Ganancia por pista**: `gain_db` en cada `[[tracks]]` (-24..48 dB, 0 por defecto, editable en la ventana de ajustes). Motivo: la captura (también la de proceso) es posterior al volumen de Windows; con el volumen del sistema muy bajo (pico de -42 dB medido con Spotify y la salida del sistema coincidiendo) el clip sale casi mudo. En el `config.toml` del usuario, Musica tiene `gain_db = 24.0`.
+- **Voz**: el reconocedor tomaba "clip that" por señuelos cercanos ("clip the", "pick that"...). Ahora "clip the/it/this/at/them/dat" se aceptan como la frase y solo quedan 5 señuelos. Con esto la voz ya disparó en la prueba manual del usuario. Si sigue fallando, probar otra frase en `[voice] phrase` (cualquier frase inglesa de 1 a 6 palabras; las más cortas y con sonidos distintos van mejor).
+- Test de apoyo ignorado: `wasapi::probe::peak_levels` (`PROBE_EXE=Spotify.exe cargo test -p clipmachine-audio --lib peak_levels -- --ignored --nocapture`) mide el pico de la salida del sistema frente al de un proceso.
+
+## Voz en español con Vosk y audio del sistema (ronda 4)
+
+- El reconocedor SAPI se sustituyó por Vosk (`crates/clipmachine-voice/src/vosk.rs`), porque Windows solo trae reconocedor en inglés y daba falsos positivos ("hola" disparaba el clip). `libvosk.dll` se carga en tiempo de ejecución con `libloading` desde la carpeta del ejecutable; el modelo `vosk-model-small-es-0.42` va en `model\` junto al ejecutable. Los archivos fuente están en `vendor\runtime\` y hay que copiarlos a `target\release\` (cuatro DLL y la carpeta `model`). La variable `CLIPMACHINE_VOSK_DIR` cambia esa carpeta (la usan los tests).
+- La gramática es cerrada: solo la frase (por defecto "graba eso") y `[unk]`. Salta con el resultado parcial o final que coincida exactamente, normalizado sin tildes. La puerta de voz (`gate.rs`) no cambia.
+- No hay voz sintética en español en el sistema, así que los tests solo comprueban que el motor carga y que frases en inglés no disparan. La frase real hay que probarla a mano con micro; no está verificada con la voz del usuario.
+- Audio del PC: el usuario no tenía pista "Sistema" en su `config.toml`; se añadió con `gain_db = 15`. La ganancia positiva pasa ahora por un limitador suave (`soft_limit` en `clipmachine-audio/src/lib.rs`) en lugar de recortar. La primera pista del MP4 es la que reproducen la mayoría de reproductores, por eso conviene que sea audible.
+- El test `cursor::tests::pointer_is_drawn_onto_the_frame` falla si Windows tiene el puntero oculto (por ejemplo, mientras se escribe); no es una regresión.
+- Nivelación automática (`Agc` en `clipmachine-audio/src/lib.rs`): las pistas que no son de micrófono suben solas hacia -20 dBFS RMS (hasta +30 dB, sube despacio y baja deprisa, no amplifica el silencio). Motivo: un clip real mostró Sistema a -29 dB de media incluso con +15 dB manuales, porque las apps suenan bajas en el mezclador de Windows. `gain_db` se suma encima; en la config del usuario se quitaron los `gain_db` manuales. Falta confirmar con un clip nuevo.
+- Carpeta por juego: el tray lanza un hilo (`spawn_game_watch` en `tray.rs`) que cada 2 s usa `GameWatcher` para saber el juego en curso. Los clips se guardan en `output_dir\<juego>\` y, si no hay juego, en `output_dir\Desktop\`. El nombre sale de la carpeta del juego en Steam/Epic/etc. o, si no, del ejecutable sin sufijos (`game_label` en `process.rs`, con test). No lee el nombre comercial del archivo de versión del exe. No probado con un juego real.
+- Spotify: un clip real mostró la pista Spotify capturada pero a -45 dB de media (pico -18 dB), igual de baja que Brave, así que no era DRM ni un proceso mal elegido: la nivelación automática debería arreglarlo. Pendiente de confirmar.
+
+## Editor de clips (`clipmachine-player`)
+
+- Nuevo binario `clipmachine-player.exe` (eframe), proceso aparte como el HUD. Se abre desde el menú del tray ("Editor de clips...") y sin argumentos carga el clip más reciente de `output_dir` (incluidas las carpetas por juego); también acepta una ruta `.mp4` o soltar un archivo en la ventana.
+- Arriba el vídeo; abajo una línea por pista de audio con onda, deslizador de volumen (−60..+18 dB; −60 es silencio), botones M (silenciar) y S (solo). Clic o arrastre en una onda para moverse; Espacio reproduce; ←/→ ±5 s.
+- `mp4.rs` es un lector mínimo solo para los MP4 de nuestro muxer. `audio.rs` decodifica AAC con `symphonia` (pura Rust) a f32, dibuja la onda y mezcla en vivo con `cpal` (el reloj de reproducción es el del audio). `video.rs` decodifica con el SourceReader de Media Foundation en NV12 y convierte a RGBA reducido (máx. 1280 px de ancho) en un hilo propio; descarta fotogramas tardíos para no perder sincronía.
+- Exportar copia (`export.rs`): copia el vídeo H.264 sin recodificar y escribe una primera pista «Mezcla» con las ganancias del editor, más (opcional) las pistas separadas con su ganancia, recodificadas a AAC con el muxer propio. Nunca sobrescribe el original.
+- Rendimiento medido en un clip 2560×1440@60: decodificar ≈ 110-240 fps, pero decodificar + convertir ronda 40-50 fps en esta máquina con otras apps abiertas; el editor se sincroniza saltando fotogramas, así que el vídeo puede ir algo menos fluido que 60 fps en reproducción. Posible mejora: convertir en otro hilo.
+- Tests: `mp4::muxer_output_roundtrips`; con un clip real (`CLIPMACHINE_TEST_CLIP`) están los ignorados `real_clip_decodes`, `real_clip_decode_speed` y `real_clip_export_roundtrip`. El export verificado con ffmpeg (decodifica sin errores, 4 pistas de audio).
+
+## Aviso de clip, «Editar clip» y pulido de las UIs (ronda 5)
+
+- `clipmachine-app/src/popup.rs`: tarjeta «Clip guardado» al estilo Medal (GDI puro, arriba a la izquierda, fundido, sin robar el foco) y sonido sintetizado en memoria (`PlaySoundW`). La ventana se marca con `WDA_EXCLUDEFROMCAPTURE` para que no salga en la grabación; **no verificado** que la duplicación de escritorio (DDA) lo respete. Clic en la tarjeta abre el editor con ese clip (`WM_OPEN_CLIP`). Config: `popup` y `sound` (ambos `true` por defecto) en `config.toml` y en la tarjeta «Avisos» del HUD. El test ignorado `popup_renders` la dibuja a un BMP (con `CLIPMACHINE_POPUP_CAPTURABLE=1`, porque la exclusión de captura también deja en negro `PrintWindow`).
+- `register_shell_verb` (tray) escribe en HKCU `Software\Classes\SystemFileAssociations\.mp4\shell\ClipMachineEdit` la entrada «Editar clip» del clic derecho de los `.mp4`. En Windows 11 aparece en el menú clásico («Mostrar más opciones» o Mayús+clic derecho); un botón en el menú nuevo exigiría una extensión de shell empaquetada (`IExplorerCommand`), que no se ha hecho. Se rescribe en cada arranque del tray.
+- Menú del tray: «Editor de clips...». HUD: botón «Editor de clips», interruptores, etiquetas alineadas y textos de voz corregidos (español).
+- Editor: botón de reproducir redondo, regla de tiempo, ondas que se iluminan al avanzar, botón ↺ para volver a 0 dB, cabecera con resolución y duración.
+
+## Ronda 6: audio del juego dentro de Brave y consumo de RAM
+
+- `find_track_root` (process.rs): si el juego en marcha cuelga del árbol de la app de una pista (Roblox lanzado desde Brave queda como hijo de `brave.exe`), capturar la raíz metía el audio del juego en esa pista. En ese caso se captura el proceso de la misma app que tiene una sesión de audio (`wasapi::session_pids`) y no es el juego ni un ancestro (en Chromium, el servicio de audio). `brave.exe` se añadió a `NOT_GAMES`. No verificado con Roblox real.
+- RAM: el anillo ocupa `buffer_seconds × bitrate`. Medido: tray con 336 MB de working set con 60 s a 30 Mbps (unos 225 MB de anillo y unos 60 MB de base). Valores por defecto y de la config del usuario: `buffer_seconds = 35`, `bitrate_bps = 24 Mbps` (unos 105 MB de anillo). Por debajo de `clip_seconds` no se puede bajar el buffer.
+- Medición de RAM (harness, 5 pistas): la base sin buffer es de unos 225 MB de memoria confirmada (controladores D3D11/NVENC y MF) y el buffer añade 70 MB tras 39 s con pantalla casi estática. Pero la memoria residente privada (la que enseña el Administrador de tareas) era de 137 MB y cae a 14–25 MB tras `EmptyWorkingSet`. El tray llama a `EmptyWorkingSet` cada 15 s (`spawn_memory_trim`, tray.rs). No verificado en el tray real tras el cambio.
+
+## Ronda 7: renombrado a Poro e instalador
+
+- Nombres de usuario: ejecutables `poro.exe` (bandeja), `poro-settings.exe`, `poro-player.exe`; títulos, carpeta de clips por defecto `Videos\Poro`, log `poro.log`, mutex y clases de ventana. Los crates conservan el prefijo `clipmachine-` y el binario de pruebas sigue siendo `clipmachine.exe`.
+- `config.template.toml` ya no trae pistas (`tracks = []`) y deja la carpeta de clips en la de vídeos de cada usuario; cada uno añade sus pistas desde Ajustes.
+- `.cargo/config.toml`: `+crt-static` para que los .exe no necesiten el runtime de Visual C++.
+- Instalador: `package.py` crea `crates/poro-setup/payload.bin` (zlib) con los archivos de `target/release`, y `cargo build --release -p poro-setup` lo incrusta en `poro-setup.exe`; copia en `dist\Poro-Setup.exe`. Instala por usuario en `%LOCALAPPDATA%\Programs\Poro` sin administrador, crea accesos directos (menú Inicio y opcionalmente escritorio), opcionalmente `Run` de HKCU, y registra `uninstall.exe` en «Aplicaciones instaladas». `--silent --dir X [--test]` instala sin ventana (`--test` solo copia). Verificado: copia de archivos, arranque de `poro.exe` desde la carpeta instalada con la config generada (sin pistas), acceso directo y clave de desinstalación. **No verificado:** pulsar «Instalar» en la ventana, el desinstalador (`--uninstall`) y el aspecto en otro PC. Requiere GPU NVIDIA (NVENC).
+- Selector de dispositivo: `TrackConfig.device` (nombre del dispositivo, solo `system`/`microphone`; sin él, el predeterminado de Windows; si el nombre no existe, también el predeterminado). `clipmachine_audio::list_devices(kind)` lista los activos por nombre. En Ajustes cada pista de micrófono/salida tiene su desplegable y el formulario «Añadir pista» empieza en Micrófono. Verificado con el test `lists_named_devices_and_picks_by_name` y una captura; no verificado grabando la voz de otro micrófono.
+- Reproductor con clips de 1080p: el decodificador alinea el alto del plano Y (1080 -> 1088), y el plano UV empieza después; antes se calculaba con el alto del vídeo y salía una franja verde y colores desplazados. Ahora el alto del plano sale del tamaño del búfer (`video.rs`). Verificado con un clip de 1080p generado con el harness.
+- Voz: (1) con `[unk]` en la gramática, «oye graba eso» llegaba como «[unk] graba eso» y no coincidía; ahora se quitan las marcas y basta con que la frase aparezca como palabras seguidas; (2) la voz se sube de nivel (AGC hasta +26 dB hacia -21 dBFS RMS) antes de dársela a Vosk, para micrófonos flojos; umbral mínimo del gate 100. Probado solo con tests unitarios; sin voz humana real.
+
+## Versión 1.2.0 (la instalada antes se conoce como 1.0.0; el instalador la registró como 0.1.0)
+
+- Frases largas (3 o más palabras): la gramática cerrada convertía «vaya mierda de canal» en «vaya mierda de juego». Ahora un segundo reconocedor de vocabulario abierto (`verifier` en `vosk.rs`) confirma el mismo enunciado: cada palabra de la frase debe aparecer en orden y casi igual (parecido > 0,8, así «juego»/«fuego» no valen; en frases de 5 o más palabras se tolera una fallada por cada 5). Las frases cortas siguen solo con la gramática. Cuesta unos segundos más de espera (hay que esperar al final del enunciado) y algo de RAM solo mientras se habla. Probado con tests unitarios de la comparación y con carga del motor; **sin voz humana real**.
+- Antirrebote del trigger: cada vez que se oye la frase (dispare o no) la espera `cooldown_seconds` empieza de nuevo. Decirla varias veces seguidas da un solo clip, y no vuelve a haber otro hasta que pasen `cooldown_seconds` sin oírla.
+- Instalador con actualización: detecta la instalación previa por la clave de desinstalación de HKCU. Reutiliza su carpeta, mantiene las casillas (escritorio, iniciar con Windows), conserva `config.toml` (no viaja en el instalador), guarda una copia en `config.anterior.toml`, trae la config si se cambia de carpeta y reabre Poro si estaba abierto. Muestra «Actualizar», «Reinstalar» o aviso si la instalada es más nueva. Verificado: actualización silenciosa simulada desde 0.1.0 (config intacta, versión 1.2.0) y captura de la ventana en modo actualización. Versión del workspace: 1.2.0.
+
+## Versión 1.2.1
+
+- Cooldown de voz: solo cuenta el clip realmente disparado. Una frase que no llega a disparar (reconocimiento fallido o descartado por el verificador) no inicia la espera, así que se puede repetir. Las frases oídas dentro de la espera tras un clip no hacen nada y no la alargan (se vuelve al comportamiento simple; sustituye al antirrebote de la 1.2.0).
+- Tarjeta «Clip guardado»: ahora arriba a la derecha, sin la exclusión de captura (`WDA_EXCLUDEFROMCAPTURE` quitada), así que sale en los clips y al compartir pantalla. Es ventana propiedad de la ventana oculta de la bandeja (con `WS_EX_TOOLWINDOW`) para no tener pestaña propia en Alt+Tab. **No verificado** en un Alt+Tab real; el causante de la «pestaña invisible» se supone que era la exclusión de captura.
+- Instalador: aviso destacado de actualización («ACTUALIZACIÓN 1.0.0 → 1.2.1») y título de ventana «Actualizar Poro a la X».
+- Repositorio público en GitHub con `release.ps1` y `CLAUDE.md` (procedimiento de publicación).

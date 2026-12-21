@@ -1,0 +1,13 @@
+[package]
+name = "clipmachine-voice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+libloading.workspace = true
+rtrb.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_System_Threading"]

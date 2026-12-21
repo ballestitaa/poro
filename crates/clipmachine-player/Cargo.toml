@@ -1,0 +1,29 @@
+[package]
+name = "clipmachine-player"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-audio.workspace = true
+clipmachine-core.workspace = true
+clipmachine-muxer.workspace = true
+cpal = "0.15"
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+rfd = { version = "0.15", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["aac"] }
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+]
+
+[[bin]]
+name = "poro-player"
+path = "src/main.rs"

@@ -1,0 +1,3 @@
+# Runtime de C estático: los .exe no necesitan el paquete «Visual C++ Redistributable».
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

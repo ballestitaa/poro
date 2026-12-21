@@ -1,0 +1,18 @@
+[package]
+name = "clipmachine-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-core.workspace = true
+clipmachine-audio.workspace = true
+eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
+rfd = { version = "0.15", default-features = false }
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"]
+
+[[bin]]
+name = "poro-settings"
+path = "src/main.rs"

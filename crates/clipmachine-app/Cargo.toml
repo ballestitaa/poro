@@ -1,0 +1,31 @@
+[package]
+name = "clipmachine-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-core.workspace = true
+clipmachine-capture.workspace = true
+clipmachine-nvenc.workspace = true
+clipmachine-buffer.workspace = true
+clipmachine-audio.workspace = true
+clipmachine-voice.workspace = true
+clipmachine-muxer.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_System_Com", "Win32_Media_Audio", "Win32_System_Registry", "Win32_Storage_Xps"]
+
+[[bin]]
+name = "clipmachine"
+path = "src/main.rs"
+
+[[bin]]
+name = "poro"
+path = "src/tray.rs"

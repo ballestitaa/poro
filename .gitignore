@@ -1,0 +1,9 @@
+/target
+/dist
+/models
+/vendor
+*.mp4
+*.tmp
+*.old
+*.old2
+crates/poro-setup/payload.bin

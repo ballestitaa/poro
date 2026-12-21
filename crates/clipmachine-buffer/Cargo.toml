@@ -1,0 +1,7 @@
+[package]
+name = "clipmachine-buffer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-core.workspace = true

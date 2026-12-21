@@ -1,0 +1,650 @@
+//! Poro de uso diario: icono en la bandeja, hotkey global y trigger de voz.
+//! Sin ventana ni UI web: un bucle de mensajes de Win32 que duerme hasta que pasa algo.
+
+#![windows_subsystem = "windows"]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+mod popup;
+
+use clipmachine_app::Recorder;
+use clipmachine_core::{parse_hotkey, Config};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Mensajes propios de la ventana oculta.
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_VOICE: u32 = WM_APP + 2;
+const WM_CLIP_DONE: u32 = WM_APP + 3;
+
+const ID_SAVE: usize = 1;
+const ID_FOLDER: usize = 2;
+const ID_PAUSE: usize = 3;
+const ID_CONFIG: usize = 4;
+const ID_RELOAD: usize = 5;
+const ID_EXIT: usize = 6;
+const ID_SETTINGS: usize = 7;
+const ID_EDITOR: usize = 8;
+/// La ventana de ajustes (otro proceso) terminó guardando.
+const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
+/// Código de salida de `poro-settings` cuando guardó cambios.
+const EXIT_SAVED: i32 = 10;
+
+static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const HOTKEY_ID: i32 = 1;
+
+/// Plantilla de `config.toml`; `@OUTPUT_DIR@` se sustituye por la carpeta de vídeos.
+const TEMPLATE: &str = include_str!("../../../config.template.toml");
+
+struct App {
+    hwnd: HWND,
+    config_path: PathBuf,
+    config: Config,
+    recorder: Option<Recorder>,
+    icon_on: HICON,
+    icon_off: HICON,
+    taskbar_created: u32,
+    hotkey_ok: bool,
+    /// Juego en primer plano (o el último abierto), actualizado por un hilo ligero.
+    game: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// Último clip guardado y su juego, para el aviso.
+    last_clip: Option<(PathBuf, String)>,
+}
+
+/// Hilo que cada 15 s devuelve a Windows las páginas que el proceso no está usando (buffer de
+/// vídeo ya codificado, memoria de los controladores). La memoria que muestra el Administrador
+/// de tareas baja mucho y las páginas vuelven solas si se necesitan (por ejemplo al guardar).
+fn spawn_memory_trim() {
+    use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let _ = std::thread::Builder::new().name("mem-trim".into()).spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+        unsafe {
+            let _ = EmptyWorkingSet(GetCurrentProcess());
+        }
+    });
+}
+
+/// Hilo que cada 2 s mira si hay un juego en primer plano y guarda su nombre.
+fn spawn_game_watch() -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out = shared.clone();
+    let _ = std::thread::Builder::new().name("game-watch".into()).spawn(move || {
+        let mut watcher = clipmachine_audio::GameWatcher::default();
+        loop {
+            let name = watcher.name();
+            if let Ok(mut g) = out.lock() {
+                if *g != name {
+                    if let Some(n) = &name {
+                        tracing::info!("juego detectado: {n}");
+                    }
+                    *g = name;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+    shared
+}
+
+/// Añade «Editar clip» al clic derecho de los `.mp4` (solo para este usuario). En Windows 11
+/// sale en "Mostrar más opciones". Se repite al arrancar por si el programa cambió de sitio.
+fn register_shell_verb() {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-player.exe"))) else {
+        return;
+    };
+    if !exe.exists() {
+        return;
+    }
+    let exe = exe.to_string_lossy().into_owned();
+    let base = r"Software\Classes\SystemFileAssociations\.mp4\shell\PoroEdit";
+    let set = |sub: &str, name: Option<&str>, value: &str| unsafe {
+        let key = wide(&format!("{base}{sub}"));
+        let name = name.map(wide);
+        let data = wide(value);
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())),
+            REG_SZ.0,
+            Some(data.as_ptr().cast()),
+            (data.len() * 2) as u32,
+        );
+    };
+    set("", None, "Editar clip");
+    set("", Some("Icon"), &format!("{exe},0"));
+    set(r"\command", None, &format!("\"{exe}\" \"%1\""));
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
+    let mut n = 0;
+    for (i, c) in text.encode_utf16().take(N - 1).enumerate() {
+        dst[i] = c;
+        n = i + 1;
+    }
+    dst[n] = 0;
+}
+
+/// Círculo de color con borde oscuro, 32x32 BGRA; evita tener que llevar un `.ico`.
+fn make_icon(r: u8, g: u8, b: u8) -> HICON {
+    const N: i32 = 32;
+    let mut xor = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let d = (((x - 15) * (x - 15) + (y - 15) * (y - 15)) as f32).sqrt();
+            let px = if d <= 11.0 {
+                [b, g, r, 255]
+            } else if d <= 14.0 {
+                [30, 30, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            xor.extend_from_slice(&px);
+        }
+    }
+    let and = vec![0u8; (N * N / 8) as usize];
+    unsafe {
+        CreateIcon(None, N, N, 1, 32, and.as_ptr(), xor.as_ptr()).unwrap_or_default()
+    }
+}
+
+impl App {
+    fn nid(&self) -> NOTIFYICONDATAW {
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            ..Default::default()
+        }
+    }
+
+    fn tip(&self) -> String {
+        if self.recorder.is_some() {
+            format!("Poro: grabando ({} guarda un clip)", self.config.hotkey)
+        } else {
+            "Poro: en pausa".into()
+        }
+    }
+
+    fn add_icon(&self) {
+        let mut nid = self.nid();
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = if self.recorder.is_some() { self.icon_on } else { self.icon_off };
+        copy_wide(&mut nid.szTip, &self.tip());
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+    }
+
+    fn refresh_icon(&self) {
+        let mut nid = self.nid();
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = if self.recorder.is_some() { self.icon_on } else { self.icon_off };
+        copy_wide(&mut nid.szTip, &self.tip());
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn notify(&self, text: &str, error: bool) {
+        let mut nid = self.nid();
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
+        copy_wide(&mut nid.szInfoTitle, "Poro");
+        copy_wide(&mut nid.szInfo, text);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        if error {
+            tracing::warn!("{text}");
+        } else {
+            tracing::info!("{text}");
+        }
+    }
+
+    fn register_hotkey(&mut self) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
+            let (mods, vk) = parse_hotkey(&self.config.hotkey).unwrap_or((0, 0x78));
+            self.hotkey_ok = RegisterHotKey(Some(self.hwnd), HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk).is_ok();
+        }
+        if !self.hotkey_ok {
+            self.notify(&format!("No se pudo registrar el atajo {}: está en uso por otra app", self.config.hotkey), true);
+        }
+    }
+
+    fn start_recording(&mut self) {
+        let hwnd = self.hwnd.0 as isize;
+        let on_voice: Arc<dyn Fn() + Send + Sync> = Arc::new(move || unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_VOICE, WPARAM(0), LPARAM(0));
+        });
+        match Recorder::start_with_voice(self.config.clone(), Some(on_voice)) {
+            Ok(r) => self.recorder = Some(r),
+            Err(e) => {
+                self.recorder = None;
+                self.notify(&format!("No se pudo iniciar la grabación: {e}"), true);
+            }
+        }
+        self.refresh_icon();
+    }
+
+    fn save_clip(&mut self, source: &str) {
+        let Some(recorder) = &self.recorder else {
+            self.notify("En pausa: reanuda la grabación para guardar clips", false);
+            return;
+        };
+        // Cada juego tiene su carpeta; sin juego en marcha va a "Desktop".
+        let game = self.game.lock().ok().and_then(|g| g.clone()).unwrap_or_else(|| "Desktop".into());
+        let dir = &self.config.output_dir.join(&game);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            self.notify(&format!("No se pudo crear {}: {e}", dir.display()), true);
+            return;
+        }
+        let t = unsafe { GetLocalTime() };
+        let name = format!(
+            "clip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.mp4",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        );
+        tracing::info!("guardando clip ({source}) en '{game}': {name}");
+        self.last_clip = Some((dir.join(&name), game.clone()));
+        let handle = recorder.dump_clip(f64::from(self.config.clip_seconds), dir.join(&name));
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let msg = match handle.wait() {
+                Ok(meta) => Ok(format!("Clip guardado: {name} ({:.1} MB)", meta.bytes as f64 / 1e6)),
+                Err(e) => Err(format!("No se pudo guardar el clip: {e}")),
+            };
+            let boxed = Box::into_raw(Box::new(msg));
+            unsafe {
+                if PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLIP_DONE, WPARAM(0), LPARAM(boxed as isize)).is_err() {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        });
+    }
+
+    fn toggle_pause(&mut self) {
+        if self.recorder.is_some() {
+            self.recorder = None;
+            self.refresh_icon();
+            self.notify("Grabación en pausa (buffer descartado)", false);
+        } else {
+            self.start_recording();
+        }
+    }
+
+    fn reload(&mut self) {
+        match Config::load(&self.config_path) {
+            Ok(config) => {
+                let was_running = self.recorder.is_some();
+                self.recorder = None;
+                self.config = config;
+                self.register_hotkey();
+                if was_running {
+                    self.start_recording();
+                } else {
+                    self.refresh_icon();
+                }
+                if self.recorder.is_some() || !was_running {
+                    self.notify("Configuración recargada", false);
+                }
+            }
+            Err(e) => self.notify(&format!("config.toml no es válido, se mantiene la anterior: {e}"), true),
+        }
+    }
+
+    fn open(&self, target: &Path, with: Option<&str>) {
+        let file = wide(&target.to_string_lossy());
+        unsafe {
+            match with {
+                Some(program) => {
+                    let program = wide(program);
+                    ShellExecuteW(None, w!("open"), PCWSTR(program.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                }
+                None => {
+                    ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                }
+            }
+        }
+    }
+
+    /// Lanza la ventana de ajustes como otro proceso (`poro-settings.exe`, junto a
+    /// este): así su interfaz solo ocupa memoria mientras está abierta.
+    fn open_settings(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if SETTINGS_OPEN.swap(true, SeqCst) {
+            return;
+        }
+        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-settings.exe")));
+        let child = exe.and_then(|exe| std::process::Command::new(exe).arg(&self.config_path).spawn().ok());
+        let Some(mut child) = child else {
+            SETTINGS_OPEN.store(false, SeqCst);
+            self.notify("No se encontró poro-settings.exe junto a la app", true);
+            return;
+        };
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let saved = child.wait().is_ok_and(|s| s.code() == Some(EXIT_SAVED));
+            SETTINGS_OPEN.store(false, SeqCst);
+            if saved {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    /// Aviso de clip guardado: tarjeta y sonido según la config; si no, el globo de siempre.
+    fn clip_saved(&self, text: &str) {
+        tracing::info!("{text}");
+        if self.config.popup {
+            let (clip, game) = self.last_clip.clone().map_or((None, String::new()), |(p, g)| (Some(p), g));
+            let subtitle = format!("Últimos {} s · {game} · clic para editar", self.config.clip_seconds);
+            popup::show(self.hwnd, "Clip guardado", &subtitle, clip);
+        } else {
+            self.notify(text, false);
+        }
+        if self.config.sound {
+            popup::chime();
+        }
+    }
+
+    /// Lanza el editor de clips (`poro-player.exe`) como proceso aparte.
+    fn open_editor(&self, clip: Option<&Path>) {
+        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-player.exe")));
+        let child = exe.and_then(|exe| {
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(c) = clip {
+                cmd.arg(c);
+            }
+            cmd.spawn().ok()
+        });
+        if child.is_none() {
+            self.notify("No se encontró poro-player.exe junto a la app", true);
+        }
+    }
+
+    fn menu(&self) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let add = |id: usize, text: String| {
+                let t = wide(&text);
+                let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
+            };
+            add(ID_SETTINGS, "Ajustes...".into());
+            add(ID_EDITOR, "Editor de clips...".into());
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(ID_SAVE, format!("Guardar clip ahora\t{}", self.config.hotkey));
+            add(ID_FOLDER, "Abrir carpeta de clips".into());
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(ID_PAUSE, if self.recorder.is_some() { "Pausar grabación" } else { "Reanudar grabación" }.into());
+            add(ID_CONFIG, "Abrir config.toml".into());
+            add(ID_RELOAD, "Recargar config".into());
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(ID_EXIT, "Salir".into());
+
+            let mut pt = Default::default();
+            let _ = GetCursorPos(&mut pt);
+            // Necesario para que el menú se cierre al hacer clic fuera.
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), self.hwnd, None);
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+        }
+    }
+
+    fn command(&mut self, id: usize) {
+        match id {
+            ID_SETTINGS => self.open_settings(),
+            ID_EDITOR => self.open_editor(None),
+            ID_SAVE => self.save_clip("menú"),
+            ID_FOLDER => {
+                let _ = std::fs::create_dir_all(&self.config.output_dir);
+                self.open(&self.config.output_dir.clone(), None);
+            }
+            ID_PAUSE => self.toggle_pause(),
+            ID_CONFIG => self.open(&self.config_path.clone(), Some("notepad.exe")),
+            ID_RELOAD => self.reload(),
+            ID_EXIT => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+    match msg {
+        WM_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                app.menu();
+            } else if event == WM_LBUTTONDBLCLK {
+                app.open_settings();
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            app.command(wparam.0 & 0xFFFF);
+            LRESULT(0)
+        }
+        WM_SETTINGS_SAVED => {
+            app.reload();
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            app.save_clip("hotkey");
+            LRESULT(0)
+        }
+        WM_VOICE => {
+            app.save_clip("voz");
+            LRESULT(0)
+        }
+        WM_CLIP_DONE => {
+            let result = *Box::from_raw(lparam.0 as *mut Result<String, String>);
+            match result {
+                Ok(text) => app.clip_saved(&text),
+                Err(text) => app.notify(&text, true),
+            }
+            LRESULT(0)
+        }
+        popup::WM_OPEN_CLIP => {
+            app.open_editor(popup::take_clip().as_deref());
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            app.recorder = None;
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+            let nid = app.nid();
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        m if m == app.taskbar_created => {
+            // El explorador se reinició: hay que volver a poner el icono.
+            app.add_icon();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn message_box(text: &str) {
+    let t = wide(text);
+    unsafe {
+        MessageBoxW(None, PCWSTR(t.as_ptr()), w!("Poro"), MB_OK | MB_ICONERROR);
+    }
+}
+
+/// Lee `config.toml`; si no existe, lo crea desde la plantilla.
+fn load_or_create(path: &Path) -> Result<Config, String> {
+    if !path.exists() {
+        let dir = clipmachine_core::default_output_dir().to_string_lossy().replace('\\', "\\\\");
+        std::fs::write(path, TEMPLATE.replace("@OUTPUT_DIR@", &dir)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Config::load(path).map_err(|e| e.to_string())
+}
+
+fn init_logging(dir: &Path) {
+    let path = dir.join("poro.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        tracing_subscriber::fmt()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .init();
+    }
+}
+
+fn main() {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let config_path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| exe_dir.join("config.toml"));
+    init_logging(config_path.parent().unwrap_or(&exe_dir));
+
+    unsafe {
+        // Los cuadros de carpeta del sistema necesitan COM en el hilo de la interfaz.
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        // Una sola instancia: dos grabadores competirían por la GPU y el hotkey.
+        let _single = CreateMutexW(None, true, w!("Local\\PoroTray")).ok();
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        let config = match load_or_create(&config_path) {
+            Ok(c) => c,
+            Err(e) => return message_box(&format!("No se pudo leer {}:\n{e}", config_path.display())),
+        };
+
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let class = w!("PoroTray");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            lpszClassName: class,
+            hbrBackground: HBRUSH::default(),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("Poro"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap_or_default();
+
+        let mut app = Box::new(App {
+            hwnd,
+            config_path,
+            config,
+            recorder: None,
+            icon_on: make_icon(220, 40, 40),
+            icon_off: make_icon(130, 130, 130),
+            taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            hotkey_ok: false,
+            game: {
+                spawn_memory_trim();
+                spawn_game_watch()
+            },
+            last_clip: None,
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
+        app.add_icon();
+        register_shell_verb();
+        app.register_hotkey();
+        app.start_recording();
+        tracing::info!("Poro iniciado ({})", app.config_path.display());
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // `app` se suelta aquí, ya sin ventana que lo use.
+        drop(app);
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    /// Muestra la tarjeta, la captura a un BMP (CLIPMACHINE_POPUP_BMP) y suena el aviso.
+    #[test]
+    #[ignore]
+    fn popup_renders() {
+        unsafe {
+            popup::show(HWND::default(), "Clip guardado", "Últimos 30 s · Rust · clic para editar", None);
+            popup::chime();
+            let end = std::time::Instant::now() + std::time::Duration::from_millis(900);
+            let mut msg = MSG::default();
+            while std::time::Instant::now() < end {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let hwnd = FindWindowW(w!("PoroToast"), PCWSTR::null()).expect("ventana de la tarjeta");
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (w, h) = (rc.right, rc.bottom);
+            use windows::Win32::Graphics::Gdi::*;
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            let bmp = CreateCompatibleBitmap(screen, w, h);
+            SelectObject(mem, bmp.into());
+            let _ = windows::Win32::Storage::Xps::PrintWindow(hwnd, mem, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2));
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 24, ..Default::default() },
+                ..Default::default()
+            };
+            let stride = ((w * 3 + 3) / 4 * 4) as usize;
+            let mut pixels = vec![0u8; stride * h as usize];
+            GetDIBits(mem, bmp, 0, h as u32, Some(pixels.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+            let mut file = b"BM".to_vec();
+            file.extend_from_slice(&(54 + pixels.len() as u32).to_le_bytes());
+            file.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0]);
+            file.extend_from_slice(&40u32.to_le_bytes());
+            file.extend_from_slice(&w.to_le_bytes());
+            file.extend_from_slice(&h.to_le_bytes());
+            file.extend_from_slice(&[1, 0, 24, 0, 0, 0, 0, 0]);
+            file.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+            file.extend_from_slice(&[0; 16]);
+            file.extend_from_slice(&pixels);
+            std::fs::write(std::env::var("CLIPMACHINE_POPUP_BMP").unwrap(), file).unwrap();
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+}

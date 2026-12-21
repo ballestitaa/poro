@@ -1,0 +1,14 @@
+[package]
+name = "clipmachine-nvenc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-core.workspace = true
+kodecs-nvenc.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_System_Threading"]

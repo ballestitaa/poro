@@ -1,0 +1,8 @@
+[package]
+name = "clipmachine-muxer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipmachine-core.workspace = true
+thiserror.workspace = true
