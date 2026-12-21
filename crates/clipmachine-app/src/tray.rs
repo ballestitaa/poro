@@ -617,6 +617,7 @@ fn init_logging(dir: &Path) {
 }
 
 fn main() {
+    clipmachine_core::set_app_id();
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let config_path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| exe_dir.join("config.toml"));
     init_logging(config_path.parent().unwrap_or(&exe_dir));

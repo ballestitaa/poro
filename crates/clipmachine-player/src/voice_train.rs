@@ -550,6 +550,9 @@ impl Modal {
 
     /// Dibuja la ventana. Devuelve `false` cuando el usuario la cierra.
     pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        // Mientras esta ventana está abierta (grabando, escuchando tomas o entrenando) la bandeja no
+        // guarda clips por voz: se renueva en cada repintado.
+        custom::mark_training(&self.paths);
         self.poll_take();
         self.poll_training();
         let mut open = true;

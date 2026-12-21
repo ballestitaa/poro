@@ -151,6 +151,14 @@ impl App {
         }
     }
 
+    /// Guarda al momento solo si la voz está activada (botón de pausa), sin tocar el resto.
+    fn apply_voice_enabled(&mut self) {
+        if let Ok(mut disk) = Config::load(&self.path) {
+            disk.voice.enabled = self.cfg.voice.enabled;
+            let _ = disk.save(&self.path);
+        }
+    }
+
     /// Barra con la probabilidad que está sacando el detector ahora mismo y una marca en el
     /// umbral: cuando la barra pasa de la marca, cuenta como acierto.
     fn level_meter(&self, ui: &mut egui::Ui) {
@@ -453,6 +461,12 @@ impl eframe::App for App {
                     Section::Voice => {
                 card(ui, "Voz", "Di «poro clipea eso» y se guarda el clip, sin tocar el teclado", |ui| {
                     toggle(ui, &mut self.cfg.voice.enabled, "Activar guardado por voz");
+                    let label = if self.cfg.voice.enabled { "Pausar: no guardar clips por voz" } else { "Reanudar el guardado por voz" };
+                    if ui.add(egui::Button::new(RichText::new(label).strong()).min_size(egui::vec2(260.0, 28.0))).clicked() {
+                        self.cfg.voice.enabled = !self.cfg.voice.enabled;
+                        self.apply_voice_enabled();
+                    }
+                    ui.label(RichText::new("La pausa se aplica al momento, sin pulsar Guardar.").size(12.0).color(MUTED));
                     ui.label(RichText::new("Usa el micrófono de las pistas de audio y se detecta sin conexión. Tras un clip, espera 4 s antes de aceptar otro.").size(12.0).color(MUTED));
                     ui.add_space(8.0);
                     row(ui, "Sensibilidad", |ui| {
@@ -687,6 +701,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    clipmachine_core::set_app_id();
     let path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| "config.toml".into());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

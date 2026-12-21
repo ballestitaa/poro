@@ -60,12 +60,12 @@ pub fn parse_release(json: &str) -> Option<Release> {
     None
 }
 
-/// Compara dos versiones `X.Y.Z`: `true` si `latest` es posterior a `current`.
+/// Compara dos versiones `X.Y.Z` (un sufijo como `-nombre` se ignora): `true` si `latest` es posterior a `current`.
 pub fn is_newer(current: &str, latest: &str) -> bool {
     let key = |v: &str| -> Vec<u32> {
         v.trim_start_matches('v')
             .split('.')
-            .map(|p| p.trim().parse().unwrap_or(0))
+            .map(|p| p.trim().chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0))
             .collect()
     };
     key(latest) > key(current)

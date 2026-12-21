@@ -141,6 +141,8 @@ struct App {
     discord: Arc<Mutex<DiscordState>>,
     /// Aviso tras marcar un clip como falso positivo (texto, es_error).
     fp_message: Option<(String, bool)>,
+    /// Tras aprender de un falso positivo se pregunta si borrar el clip.
+    fp_ask_delete: bool,
     /// Ventana para entrenar la frase de voz, mientras está abierta.
     voice_modal: Option<voice_train::Modal>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
@@ -248,6 +250,7 @@ impl App {
             *d = DiscordState::Idle;
         }
         self.fp_message = None;
+        self.fp_ask_delete = false;
         match load(path, ctx) {
             Ok(l) => {
                 self.error = None;
@@ -1727,6 +1730,17 @@ impl App {
                 if let Some((m, is_error)) = &self.fp_message {
                     ui.label(RichText::new(m).size(12.0).color(if *is_error { DANGER } else { GOOD }));
                 }
+                if self.fp_ask_delete {
+                    ui.label(RichText::new("¿Quieres borrar el clip?").size(13.0).color(TEXT));
+                    ui.horizontal(|ui| {
+                        if action_button(ui, ic::DELETE, "Sí, borrar", (w - 8.0) / 2.0, Kind::Danger).clicked() {
+                            action = DetailAction::Delete;
+                        }
+                        if action_button(ui, "", "No", (w - 8.0) / 2.0, Kind::Normal).clicked() {
+                            self.fp_ask_delete = false;
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 if action_button(
                     ui,
@@ -1839,11 +1853,17 @@ impl App {
             DetailAction::FalsePositive => {
                 let result = clipmachine_voice::custom::read_trigger_window(&path)
                     .ok_or_else(|| "este clip no guarda el audio del disparo".to_string())
-                    .and_then(|w| clipmachine_voice::custom::add_extra_negative(&clipmachine_voice::Paths::beside_exe(), &w));
+                    .and_then(|w| clipmachine_voice::custom::learn_false_positive(&clipmachine_voice::Paths::beside_exe(), &w));
+                self.fp_ask_delete = false;
                 self.fp_message = Some(match result {
-                    Ok(()) => {
+                    Ok(learned) => {
                         let _ = std::fs::remove_file(clipmachine_voice::custom::trigger_sidecar(&path));
-                        ("Anotado. Se usará la próxima vez que guardes una frase (Entrenar voz → Editar → Guardar y activar).".to_string(), false)
+                        self.fp_ask_delete = !self.lib.is_favorite(&path);
+                        if learned {
+                            ("Aprendido: tu frase ya no se activará con este audio.".to_string(), false)
+                        } else {
+                            ("Anotado, pero «poro clipea eso» no se puede corregir: entrena tu propia frase para que aprenda de los falsos positivos.".to_string(), false)
+                        }
                     }
                     Err(e) => (format!("No se pudo anotar: {e}"), true),
                 });
@@ -2146,6 +2166,7 @@ fn hand_over_to_running_hub(dir: &Path, clip: Option<&Path>) -> bool {
 }
 
 fn main() -> eframe::Result {
+    clipmachine_core::set_app_id();
     let dir = exe_dir();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let start_tray = args.iter().any(|a| a == "--iniciar");
@@ -2212,6 +2233,7 @@ fn main() -> eframe::Result {
                 voice_modal: None,
                 discord: Arc::new(Mutex::new(DiscordState::Idle)),
                 fp_message: None,
+                fp_ask_delete: false,
                 view: (Page::Library, None),
                 view_since: std::time::Instant::now(),
                 fade: 1.0,

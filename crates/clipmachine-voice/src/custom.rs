@@ -41,6 +41,22 @@ impl LinearModel {
         1.0 / (1.0 + (-(dot(&self.w, x) + self.b)).exp())
     }
 
+    /// Aprende al instante que `x` no es la frase: baja la salida (en logit) hasta `target`
+    /// moviendo los pesos lo justo en la dirección de `x`. No hace falta reentrenar; las ventanas
+    /// parecidas a `x` también bajan.
+    pub fn unlearn(&mut self, x: &[f32], target_logit: f32) {
+        let z = dot(&self.w, x) + self.b;
+        if z <= target_logit {
+            return;
+        }
+        let norm = dot(x, x) + 1.0;
+        let delta = (z - target_logit) / norm;
+        for (w, v) in self.w.iter_mut().zip(x) {
+            *w -= delta * v;
+        }
+        self.b -= delta;
+    }
+
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let mut bytes = Vec::with_capacity(12 + self.w.len() * 4);
         bytes.extend_from_slice(MAGIC);
@@ -264,7 +280,7 @@ pub fn train_to(paths: &Paths, takes: &[Vec<f32>], out: &Path) -> Result<Report,
 
 const TRAINING_FLAG: &str = "voice_training.lock";
 /// Cuánto tiempo vale el aviso de «entrenando» desde la última vez que se renovó.
-const TRAINING_FLAG_LIFE: std::time::Duration = std::time::Duration::from_secs(4);
+const TRAINING_FLAG_LIFE: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Avisa a la bandeja de que se están grabando tomas: mientras el aviso esté vigente no guarda
 /// clips por voz (si no, la frase que dices para entrenar guardaría un clip). Hay que renovarlo
@@ -322,9 +338,41 @@ pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &file)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// Logit al que se baja una ventana marcada como falso positivo (probabilidad ≈ 0,02).
+const FALSE_POSITIVE_LOGIT: f32 = -4.0;
+
+/// Aprende de un falso positivo sin reentrenar: guarda la ventana como negativo para futuros
+/// entrenamientos y corrige al momento el modelo de la frase personalizada activa (y su copia
+/// en la biblioteca de frases, para que no se pierda al volver a activarla). Devuelve `false`
+/// si no hay frase personalizada (el modelo por defecto no se puede corregir).
+pub fn learn_false_positive(paths: &Paths, window: &[f32]) -> Result<bool, String> {
+    add_extra_negative(paths, window)?;
+    let active = paths.custom_model();
+    if !active.exists() {
+        return Ok(false);
+    }
+    let fix = |file: &Path| -> Result<(), String> {
+        let mut model = LinearModel::load(file)?;
+        model.unlearn(window, FALSE_POSITIVE_LOGIT);
+        let tmp = file.with_extension("tmp");
+        model.save(&tmp)?;
+        std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+    };
+    // La copia de la biblioteca primero: si falla, el modelo activo no cambia.
+    let root = paths.data_dir.join("voice_phrases");
+    if let Ok(name) = std::fs::read_to_string(root.join("active.txt")) {
+        let copy = root.join(name.trim()).join("model.bin");
+        if copy.exists() {
+            fix(&copy)?;
+        }
+    }
+    fix(&active)?;
+    Ok(true)
+}
+
 const MONITOR_FLAG: &str = "voice_monitor.flag";
 const LEVEL_FILE: &str = "voice_level.txt";
-const MONITOR_LIFE: std::time::Duration = std::time::Duration::from_secs(2);
+const MONITOR_LIFE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// La ventana de ajustes lo renueva mientras muestra el medidor: el hilo de voz solo publica
 /// la probabilidad actual mientras el aviso es reciente (así no escribe a disco para nada).
@@ -451,5 +499,17 @@ mod tests {
         assert!(start <= 19_200 + 8 * CHUNK && start + FEATURES / EMB_DIM * CHUNK >= 35_200 - 8 * CHUNK, "{start}");
         assert!(!has_voice(&vec![5.0f32; 16_000 * 3]), "el silencio no es una toma");
         assert!(!has_voice(&pcm[..16_000]), "una toma demasiado corta no vale");
+    }
+
+    #[test]
+    fn unlearn_lowers_the_window_without_breaking_the_others() {
+        let mut model = LinearModel { w: vec![0.01; FEATURES], b: 0.0 };
+        let bad: Vec<f32> = (0..FEATURES).map(|i| ((i % 7) as f32) * 0.3).collect();
+        let other: Vec<f32> = (0..FEATURES).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let before_other = model.predict(&other);
+        assert!(model.predict(&bad) > 0.9);
+        model.unlearn(&bad, FALSE_POSITIVE_LOGIT);
+        assert!(model.predict(&bad) < 0.03);
+        assert!((model.predict(&other) - before_other).abs() < 0.2);
     }
 }

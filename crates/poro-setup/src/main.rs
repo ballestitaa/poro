@@ -419,6 +419,9 @@ impl eframe::App for Setup {
 }
 
 fn main() -> eframe::Result {
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("Poro.Clips"));
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--uninstall") {
         uninstall();

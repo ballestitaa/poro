@@ -515,3 +515,14 @@ mod voice_threshold_tests {
         assert_eq!(old.voice.threshold, 0.65);
     }
 }
+
+/// Identificador común de todas las ventanas de Poro (hub, ajustes, instalador): con el mismo,
+/// Windows las agrupa bajo un solo icono en la barra de tareas. Hay que llamarlo al arrancar,
+/// antes de crear ninguna ventana.
+pub fn set_app_id() {
+    use windows::core::w;
+    use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    unsafe {
+        let _ = SetCurrentProcessExplicitAppUserModelID(w!("Poro.Clips"));
+    }
+}
