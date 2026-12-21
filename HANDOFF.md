@@ -311,3 +311,8 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Comprobado**: tests del recorte (fotograma clave, audio) y de las prácticas, y exportación real recortada de un clip (vídeo y audio de la misma duración).
 - **Sin verificar**: la práctica con el micrófono real en el hub, los botones y topes nuevos con ratón y teclado, y que más prácticas mejoren la detección en partida.
 
+## Versión 2.4.2: falsos positivos por frase
+
+- Los falsos positivos («Fue un falso positivo» y las dudas «No la dije») son ahora de cada frase (`voice_phrases\<frase>\extra_neg_embeddings.bin`), igual que los positivos. Antes eran comunes. El archivo común antiguo se mueve a la frase activa la primera vez que se entrena o se marca algo (`custom::migrate_negatives`). Las marcas van a la frase activa en el momento de marcar.
+- Comprobado con un test de la separación y de la migración. Sin verificar: la migración y el botón con los datos reales desde el hub.
+

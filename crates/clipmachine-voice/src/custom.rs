@@ -289,7 +289,8 @@ pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], phrase_dir: Option<&P
     let mut neg = load_negatives(&paths.model_dir.join("neg_embeddings.bin"))?;
     // Los falsos positivos que el usuario ha marcado pesan más que un negativo normal: cada uno
     // se repite para que no se pierda entre las 2000 ventanas de base.
-    if let Ok(extra) = load_negatives(&paths.extra_negatives()) {
+    migrate_negatives(paths);
+    if let Some(Ok(extra)) = phrase_dir.map(|d| load_negatives(&d.join(NEGATIVES_FILE))) {
         for _ in 0..EXTRA_REPEAT {
             neg.extend_from_slice(&extra);
         }
@@ -373,10 +374,35 @@ fn append_window(file: &Path, window: &[f32]) -> Result<(), String> {
     std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Añade una ventana a `extra_neg_embeddings.bin`: el usuario la marcó como falso positivo y
-/// las próximas calibraciones la tendrán en cuenta. Vale para cualquier frase.
-pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
-    append_window(&paths.extra_negatives(), window)
+const NEGATIVES_FILE: &str = "extra_neg_embeddings.bin";
+
+/// Archivo con los falsos positivos de una frase. Cada frase tiene los suyos: lo que no debe
+/// activar una puede ser justo lo que se dice en otra.
+pub fn phrase_negatives(paths: &Paths, phrase: &str) -> PathBuf {
+    paths.data_dir.join("voice_phrases").join(phrase).join(NEGATIVES_FILE)
+}
+
+/// Hasta la 2.4.1 los falsos positivos eran comunes a todas las frases, en un archivo junto a
+/// `config.toml`. Pasan a la frase activa, si todavía no tiene los suyos.
+pub fn migrate_negatives(paths: &Paths) {
+    let old = paths.data_dir.join(NEGATIVES_FILE);
+    if !old.exists() {
+        return;
+    }
+    let Ok(name) = std::fs::read_to_string(paths.data_dir.join("voice_phrases").join("active.txt")) else { return };
+    let new = phrase_negatives(paths, name.trim());
+    if !name.trim().is_empty() && new.parent().is_some_and(Path::is_dir) && !new.exists() {
+        if let Err(e) = std::fs::rename(&old, &new) {
+            tracing::warn!("voz: no se pudieron mover los falsos positivos: {e}");
+        }
+    }
+}
+
+/// Añade una ventana a los falsos positivos de la frase `phrase`: el usuario la marcó y las
+/// próximas calibraciones de esa frase la tendrán en cuenta.
+pub fn add_extra_negative(paths: &Paths, phrase: &str, window: &[f32]) -> Result<(), String> {
+    migrate_negatives(paths);
+    append_window(&phrase_negatives(paths, phrase), window)
 }
 
 const POSITIVES_FILE: &str = "extra_pos_embeddings.bin";
@@ -602,7 +628,7 @@ pub fn absorb_doubts(paths: &Paths, features: &mut Features, phrase: &str) -> (u
                 if said {
                     add_extra_positive(paths, phrase, w)?;
                 } else {
-                    add_extra_negative(paths, w)?;
+                    add_extra_negative(paths, phrase, w)?;
                 }
             }
             Ok(())
@@ -741,17 +767,24 @@ mod tests {
     }
 
     #[test]
-    fn false_positives_accumulate_in_the_extra_file() {
+    fn false_positives_are_kept_per_phrase_and_old_ones_move_to_the_active_one() {
         let dir = std::env::temp_dir().join("poro_test_extra_neg");
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let phrases = dir.join("voice_phrases");
+        std::fs::create_dir_all(phrases.join("a")).unwrap();
+        std::fs::create_dir_all(phrases.join("b")).unwrap();
         let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
-        assert!(add_extra_negative(&paths, &[0.0; 10]).is_err());
-        add_extra_negative(&paths, &vec![0.5; FEATURES]).unwrap();
-        add_extra_negative(&paths, &vec![-1.0; FEATURES]).unwrap();
-        let back = load_negatives(&paths.extra_negatives()).unwrap();
-        assert_eq!(back.len(), 2 * FEATURES);
-        assert_eq!((back[0], back[FEATURES]), (0.5, -1.0));
+        // Archivo común de versiones anteriores, con la frase «a» activa.
+        append_window(&dir.join(NEGATIVES_FILE), &vec![2.0; FEATURES]).unwrap();
+        std::fs::write(phrases.join("active.txt"), "a").unwrap();
+        assert!(add_extra_negative(&paths, "a", &[0.0; 10]).is_err());
+        add_extra_negative(&paths, "a", &vec![0.5; FEATURES]).unwrap();
+        add_extra_negative(&paths, "a", &vec![-1.0; FEATURES]).unwrap();
+        assert!(!dir.join(NEGATIVES_FILE).exists());
+        let back = load_negatives(&phrase_negatives(&paths, "a")).unwrap();
+        assert_eq!(back.len(), 3 * FEATURES);
+        assert_eq!((back[0], back[FEATURES], back[2 * FEATURES]), (2.0, 0.5, -1.0));
+        assert!(!phrase_negatives(&paths, "b").exists(), "cada frase tiene los suyos");
         let clip = dir.join("clip.mp4");
         write_trigger_window(&clip, &vec![0.25; FEATURES]).unwrap();
         assert_eq!(read_trigger_window(&clip).unwrap()[7], 0.25);

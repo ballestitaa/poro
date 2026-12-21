@@ -1932,9 +1932,9 @@ impl App {
                 let result = clipmachine_voice::custom::read_trigger_window(&path)
                     .ok_or_else(|| "este clip no guarda el audio del disparo".to_string())
                     .and_then(|w| match (&phrase, correct) {
-                        (_, false) => clipmachine_voice::custom::add_extra_negative(&voice_paths, &w),
+                        (Some(name), false) => clipmachine_voice::custom::add_extra_negative(&voice_paths, name, &w),
                         (Some(name), true) => clipmachine_voice::custom::add_extra_positive(&voice_paths, name, &w),
-                        (None, true) => Ok(()),
+                        (None, _) => Ok(()),
                     });
                 self.fp_ask_delete = false;
                 self.fp_message = Some(match result {

@@ -48,11 +48,6 @@ impl Paths {
         Self { runtime_dll: dir.join("onnxruntime.dll"), model_dir: dir.join("wakeword"), data_dir: dir }
     }
 
-    /// Falsos positivos que el usuario ha marcado en el hub (puede no existir).
-    pub fn extra_negatives(&self) -> PathBuf {
-        self.data_dir.join("extra_neg_embeddings.bin")
-    }
-
     /// Modelo de la frase personalizada del usuario (puede no existir).
     pub fn custom_model(&self) -> PathBuf {
         self.data_dir.join("custom_wakeword.bin")
