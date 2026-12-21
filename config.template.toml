@@ -46,3 +46,7 @@ hdr_sdr_white_nits = 200.0
 # (no abre otro stream) y se detecta sin conexión. Necesita una pista de micrófono.
 [voice]
 enabled = true
+# Guarda unos segundos de audio del micro cuando el detector duda sin disparar, para que
+# puedas decir en el hub si dijiste la frase y la voz aprenda. Solo con frase personalizada;
+# se borran solos a los 3 días.
+save_doubts = true

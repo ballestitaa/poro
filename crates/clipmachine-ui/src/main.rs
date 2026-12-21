@@ -479,6 +479,9 @@ impl eframe::App for App {
                     ui.label(RichText::new("Más bajo detecta la frase más fácil pero se equivoca más; más alto exige decirla claro.").size(12.0).color(MUTED));
                     ui.add_space(6.0);
                     self.level_meter(ui);
+                    ui.add_space(8.0);
+                    toggle(ui, &mut self.cfg.voice.save_doubts, "Guardar audio de las dudas para que la voz aprenda");
+                    ui.label(RichText::new("Con una frase personalizada, si Poro duda sin disparar guarda 3 s de tu micro (máximo 30, se borran a los 3 días) para que los revises en «Entrenar frase de voz». Se queda en tu PC.").size(12.0).color(MUTED));
                 });
                     }
                     Section::Alerts => {

@@ -65,5 +65,6 @@ Poro comprueba en GitHub si hay una versión nueva al abrir el hub y cada 6 hora
 - **Sensibilidad de la voz** (ajustes → Voz): un slider con un medidor en vivo de lo que oye el detector.
 - **Espacio en disco** (ajustes → Clips): tope en GB y/o días; lo más antiguo va a la papelera y los favoritos nunca se borran.
 - **Copiar para Discord** (detalle de un clip): deja el clip en el portapapeles, reducido a menos de 10 MB si hace falta (necesita [ffmpeg](https://ffmpeg.org/) instalado, por ejemplo con `winget install Gyan.FFmpeg`).
-- **Fue un falso positivo** (detalle de un clip guardado por voz): enseña al detector de tu frase personalizada a no repetir ese error.
+- **Fue correcto / Fue un falso positivo** (detalle de un clip guardado por voz): la frase personalizada se reentrena sola con tu respuesta y solo cambia si sigue reconociendo tus tomas.
+- **Dudas del detector** (hub → Entrenar voz): si Poro duda sin guardar clip, guarda 3 s del micro (máximo 30, se borran a los 3 días; se puede desactivar en ajustes → Voz) para que digas si dijiste la frase y aprenda de tu voz en partida.
 

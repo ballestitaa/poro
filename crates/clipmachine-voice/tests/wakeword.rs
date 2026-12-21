@@ -79,7 +79,7 @@ fn spawned_thread_fires_on_a_real_recording() {
     let counter = fired.clone();
     let _handle = clipmachine_voice::spawn(p, rx, Arc::new(move |_: &[f32]| {
         counter.fetch_add(1, SeqCst);
-    }), clipmachine_voice::DEFAULT_THRESHOLD);
+    }), clipmachine_voice::DEFAULT_THRESHOLD, false);
     for block in pcm.chunks(4800) {
         while tx.slots() < block.len() {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -135,4 +135,26 @@ fn custom_phrase_trains_from_eight_takes() {
     assert!(!Detector::new(&p).unwrap().is_custom(), "sin archivo vuelve al modelo por defecto");
     assert!(hit * 10 >= held_out.len() * 7);
     assert!(fp_real <= 3 && fp_hard <= 10);
+}
+
+/// Reentrena una frase ya guardada (copia de `voice_phrases\<nombre>` en una carpeta de datos de
+/// prueba) con sus falsos positivos y comprueba que el modelo nuevo se aplica y sigue
+/// reconociendo las tomas. `CLIPMACHINE_PHRASE_DATA` es esa carpeta y `CLIPMACHINE_PHRASE_NAME`
+/// el nombre de la frase.
+#[test]
+#[ignore]
+fn retrain_keeps_recognizing_the_takes() {
+    let (Some(mut p), Ok(data), Ok(name)) = (paths(), std::env::var("CLIPMACHINE_PHRASE_DATA"), std::env::var("CLIPMACHINE_PHRASE_NAME")) else {
+        return;
+    };
+    p.data_dir = PathBuf::from(data);
+    let dir = p.data_dir.join("voice_phrases").join(&name);
+    let takes: Vec<Vec<f32>> = (1..=8).map(|i| read_wav(&dir.join(format!("take{i}.wav")))).collect();
+    let r = clipmachine_voice::custom::retrain_phrase(&p, &name, &takes).expect("reentrena");
+    println!("tomas reconocidas: {}/{}  positivo medio {:.2}  falsos {:.3}  aplicado: {}", r.report.takes_detected, r.report.takes, r.report.positive_mean, r.report.negative_false_rate, r.applied);
+    assert!(r.applied, "el modelo nuevo debe aplicarse");
+    let mut d = Detector::new(&p).expect("modelos cargan");
+    let fired = takes.iter().filter(|t| fires(&mut d, t)).count();
+    println!("el detector en directo dispara con {fired}/8 tomas");
+    assert!(fired >= 6);
 }

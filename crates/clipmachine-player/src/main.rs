@@ -143,6 +143,8 @@ struct App {
     fp_message: Option<(String, bool)>,
     /// Tras aprender de un falso positivo se pregunta si borrar el clip.
     fp_ask_delete: bool,
+    /// Reentrenamiento de la frase en marcha tras marcar un clip como correcto o falso positivo.
+    retrain: Option<std::sync::mpsc::Receiver<Result<clipmachine_voice::custom::Retrained, String>>>,
     /// Ventana para entrenar la frase de voz, mientras está abierta.
     voice_modal: Option<voice_train::Modal>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
@@ -727,6 +729,7 @@ enum DetailAction {
     Export,
     Discord,
     FalsePositive,
+    Correct,
     Reveal,
     Rename,
     Delete,
@@ -1720,12 +1723,23 @@ impl App {
                     _ => {}
                 }
                 // Solo los clips guardados por voz tienen la ventana del disparo.
-                if clipmachine_voice::custom::trigger_sidecar(&path).exists()
-                    && action_button(ui, ic::DELETE, "Fue un falso positivo", w, Kind::Normal)
-                        .on_hover_text("Poro no debió guardar este clip: se tendrá en cuenta al entrenar tu frase")
+                if clipmachine_voice::custom::trigger_sidecar(&path).exists() {
+                    if action_button(ui, ic::STAR_FILL, "Fue correcto", w, Kind::Normal)
+                        .on_hover_text("Dije la frase: Poro aprende de este audio para detectarte mejor")
                         .clicked()
-                {
-                    action = DetailAction::FalsePositive;
+                    {
+                        action = DetailAction::Correct;
+                    }
+                    ui.add_space(6.0);
+                    if action_button(ui, ic::DELETE, "Fue un falso positivo", w, Kind::Normal)
+                        .on_hover_text("Poro no debió guardar este clip: aprende a no activarse con este audio")
+                        .clicked()
+                    {
+                        action = DetailAction::FalsePositive;
+                    }
+                }
+                if self.retrain.is_some() {
+                    ui.label(RichText::new("Reentrenando tu frase…").size(12.0).color(MUTED));
                 }
                 if let Some((m, is_error)) = &self.fp_message {
                     ui.label(RichText::new(m).size(12.0).color(if *is_error { DANGER } else { GOOD }));
@@ -1850,19 +1864,29 @@ impl App {
             DetailAction::None => {}
             DetailAction::Favorite => self.lib.toggle_favorite(&path),
             DetailAction::Export => self.export_open = true,
-            DetailAction::FalsePositive => {
+            DetailAction::FalsePositive | DetailAction::Correct => {
+                let correct = matches!(action, DetailAction::Correct);
+                let voice_paths = clipmachine_voice::Paths::beside_exe();
+                let phrase = voice_train::active_phrase(&voice_paths.data_dir);
                 let result = clipmachine_voice::custom::read_trigger_window(&path)
                     .ok_or_else(|| "este clip no guarda el audio del disparo".to_string())
-                    .and_then(|w| clipmachine_voice::custom::learn_false_positive(&clipmachine_voice::Paths::beside_exe(), &w));
+                    .and_then(|w| match (&phrase, correct) {
+                        (_, false) => clipmachine_voice::custom::add_extra_negative(&voice_paths, &w),
+                        (Some(name), true) => clipmachine_voice::custom::add_extra_positive(&voice_paths, name, &w),
+                        (None, true) => Ok(()),
+                    });
                 self.fp_ask_delete = false;
                 self.fp_message = Some(match result {
-                    Ok(learned) => {
+                    Ok(()) => {
                         let _ = std::fs::remove_file(clipmachine_voice::custom::trigger_sidecar(&path));
-                        self.fp_ask_delete = !self.lib.is_favorite(&path);
-                        if learned {
-                            ("Aprendido: tu frase ya no se activará con este audio.".to_string(), false)
-                        } else {
-                            ("Anotado, pero «poro clipea eso» no se puede corregir: entrena tu propia frase para que aprenda de los falsos positivos.".to_string(), false)
+                        self.fp_ask_delete = !correct && !self.lib.is_favorite(&path);
+                        match (voice_train::start_retrain(&voice_paths), correct) {
+                            (Some(rx), _) => {
+                                self.retrain = Some(rx);
+                                ("Anotado. Reentrenando tu frase…".to_string(), false)
+                            }
+                            (None, true) => ("«poro clipea eso» no se puede mejorar con tu voz: entrena tu propia frase en Ajustes de voz para que aprenda.".to_string(), false),
+                            (None, false) => ("Anotado, pero «poro clipea eso» no se puede corregir: entrena tu propia frase para que aprenda de los falsos positivos.".to_string(), false),
                         }
                     }
                     Err(e) => (format!("No se pudo anotar: {e}"), true),
@@ -1894,6 +1918,22 @@ impl App {
             DetailAction::Rename => self.rename_current(ctx),
             DetailAction::Delete => self.delete_current(),
         }
+    }
+
+    /// Recoge el resultado del reentrenamiento lanzado desde un clip.
+    fn poll_retrain(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(rx) = &self.retrain else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("el reentrenamiento se interrumpió".into()),
+        };
+        self.retrain = None;
+        self.fp_message = Some(voice_train::retrain_message(result));
     }
 
     fn export_window(&mut self, ctx: &egui::Context) {
@@ -2107,6 +2147,7 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
+        self.poll_retrain(ctx);
         self.top_bar(ctx);
         self.update_banner(ctx);
         self.rail(ctx);
@@ -2234,6 +2275,7 @@ fn main() -> eframe::Result {
                 discord: Arc::new(Mutex::new(DiscordState::Idle)),
                 fp_message: None,
                 fp_ask_delete: false,
+                retrain: None,
                 view: (Page::Library, None),
                 view_since: std::time::Instant::now(),
                 fade: 1.0,

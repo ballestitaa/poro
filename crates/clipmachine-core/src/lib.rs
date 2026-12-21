@@ -140,11 +140,15 @@ pub struct VoiceConfig {
     /// Probabilidad mínima (0.45 a 0.85) para dar por buena la frase: más baja detecta más
     /// fácil y se equivoca más; más alta exige hablar claro.
     pub threshold: f32,
+    /// Guardar unos segundos de audio del micro cuando el detector duda sin disparar, para que
+    /// el usuario diga en el hub si dijo la frase y la voz aprenda de ello. Solo con una frase
+    /// personalizada; se borran solos a los 3 días.
+    pub save_doubts: bool,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        Self { enabled: true, threshold: 0.65 }
+        Self { enabled: true, threshold: 0.65, save_doubts: true }
     }
 }
 

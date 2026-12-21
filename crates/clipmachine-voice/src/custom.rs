@@ -7,7 +7,7 @@
 //! - `neg_embeddings.bin`: `u32` N, `u32` dim (1536), luego N × dim `f32`.
 //! - `custom_wakeword.bin`: `b"PWK1"`, `u32` dim, dim `f32` de pesos y un `f32` de sesgo.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::{Features, Paths, CHUNK, DEFAULT_THRESHOLD as THRESHOLD, EMB_DIM, EMB_FRAMES};
 
@@ -19,7 +19,7 @@ const WARMUP: usize = 10;
 /// en directo la frase pasa por la ventana deslizante en posiciones distintas.
 const SHIFTS: usize = 2;
 /// Energía media mínima (RMS en escala i16) para dar una toma por buena.
-const MIN_VOICE_RMS: f32 = 100.0;
+pub(crate) const MIN_VOICE_RMS: f32 = 100.0;
 /// Los falsos positivos pesan 5 veces más que los aciertos en la pérdida.
 const FALSE_POSITIVE_WEIGHT: f32 = 5.0;
 const EPOCHS: usize = 100;
@@ -39,22 +39,6 @@ pub struct LinearModel {
 impl LinearModel {
     pub fn predict(&self, x: &[f32]) -> f32 {
         1.0 / (1.0 + (-(dot(&self.w, x) + self.b)).exp())
-    }
-
-    /// Aprende al instante que `x` no es la frase: baja la salida (en logit) hasta `target`
-    /// moviendo los pesos lo justo en la dirección de `x`. No hace falta reentrenar; las ventanas
-    /// parecidas a `x` también bajan.
-    pub fn unlearn(&mut self, x: &[f32], target_logit: f32) {
-        let z = dot(&self.w, x) + self.b;
-        if z <= target_logit {
-            return;
-        }
-        let norm = dot(x, x) + 1.0;
-        let delta = (z - target_logit) / norm;
-        for (w, v) in self.w.iter_mut().zip(x) {
-            *w -= delta * v;
-        }
-        self.b -= delta;
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -111,6 +95,10 @@ pub struct Report {
     pub positive_mean: f32,
     /// Fracción de negativos que superan el umbral de detección.
     pub negative_false_rate: f32,
+    /// Tomas del usuario usadas y cuántas de ellas supera el umbral con alguna de sus ventanas.
+    /// Es la prueba de que el modelo sigue reconociendo la frase.
+    pub takes: usize,
+    pub takes_detected: usize,
 }
 
 /// Regresión logística con BCE ponderada por clase, estandarización de las entradas, L2 y
@@ -193,6 +181,8 @@ pub fn train(pos: &[f32], neg: &[f32]) -> (LinearModel, Report) {
         negatives: n_neg,
         positive_mean,
         negative_false_rate: false_hits as f32 / n_neg.max(1) as f32,
+        takes: 0,
+        takes_detected: 0,
     };
     (model, report)
 }
@@ -212,7 +202,7 @@ pub fn load_negatives(path: &Path) -> Result<Vec<f32>, String> {
     Ok(bytes[8..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
-fn rms(block: &[f32]) -> f32 {
+pub(crate) fn rms(block: &[f32]) -> f32 {
     (block.iter().map(|v| v * v).sum::<f32>() / block.len().max(1) as f32).sqrt()
 }
 
@@ -257,13 +247,33 @@ pub fn take_windows(features: &mut Features, pcm: &[f32]) -> Result<Vec<f32>, St
     Ok(out)
 }
 
+/// Veces que se repite cada ventana positiva real (clip correcto o duda confirmada): son pocas
+/// frente a las ventanas de las tomas y hay que evitar que se pierdan.
+const EXTRA_POSITIVE_REPEAT: usize = 4;
+
 /// Entrena con las tomas del usuario y guarda el modelo en `out`. Tarda menos de un segundo
 /// sin contar la carga de los modelos. Para usarlo hay que copiarlo a `Paths::custom_model`.
 pub fn train_to(paths: &Paths, takes: &[Vec<f32>], out: &Path) -> Result<Report, String> {
+    train_with_extra(paths, takes, None, out)
+}
+
+/// Como [`train_to`], y además suma los positivos reales de `extra_positives` (ventanas de
+/// clips marcados como correctos y de dudas confirmadas, ver [`phrase_positives`]).
+pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], extra_positives: Option<&Path>, out: &Path) -> Result<Report, String> {
     let mut features = Features::new(paths)?;
     let mut pos = Vec::new();
+    let mut take_ranges = Vec::new();
     for (i, take) in takes.iter().enumerate() {
+        let start = pos.len();
         pos.extend(take_windows(&mut features, take).map_err(|e| format!("toma {}: {e}", i + 1))?);
+        take_ranges.push(start..pos.len());
+    }
+    if let Some(file) = extra_positives.filter(|f| f.exists()) {
+        if let Ok(extra) = load_negatives(file) {
+            for _ in 0..EXTRA_POSITIVE_REPEAT {
+                pos.extend_from_slice(&extra);
+            }
+        }
     }
     let mut neg = load_negatives(&paths.model_dir.join("neg_embeddings.bin"))?;
     // Los falsos positivos que el usuario ha marcado pesan más que un negativo normal: cada uno
@@ -273,7 +283,12 @@ pub fn train_to(paths: &Paths, takes: &[Vec<f32>], out: &Path) -> Result<Report,
             neg.extend_from_slice(&extra);
         }
     }
-    let (model, report) = train(&pos, &neg);
+    let (model, mut report) = train(&pos, &neg);
+    report.takes = takes.len();
+    report.takes_detected = take_ranges
+        .iter()
+        .filter(|r| rows(&pos[r.start..r.end]).iter().any(|w| model.predict(w) >= THRESHOLD))
+        .count();
     model.save(out)?;
     Ok(report)
 }
@@ -331,53 +346,255 @@ pub fn read_trigger_window(clip: &Path) -> Option<Vec<f32>> {
     (bytes.len() == FEATURES * 4).then(|| bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
 }
 
-/// Añade una ventana a `extra_neg_embeddings.bin` (mismo formato que `neg_embeddings.bin`):
-/// el usuario la marcó como falso positivo y las próximas calibraciones la tendrán en cuenta.
-pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
+/// Añade una ventana (16×96 valores) al final de un archivo de ventanas, con el mismo formato
+/// que `neg_embeddings.bin`.
+fn append_window(file: &Path, window: &[f32]) -> Result<(), String> {
     if window.len() != FEATURES {
         return Err("ventana de tamaño inesperado".into());
     }
-    let file = paths.extra_negatives();
-    let mut all = if file.exists() { load_negatives(&file)? } else { Vec::new() };
+    let mut all = if file.exists() { load_negatives(file)? } else { Vec::new() };
     all.extend_from_slice(window);
     let mut bytes = Vec::with_capacity(8 + all.len() * 4);
     bytes.extend_from_slice(&((all.len() / FEATURES) as u32).to_le_bytes());
     bytes.extend_from_slice(&(FEATURES as u32).to_le_bytes());
     bytes.extend(all.iter().flat_map(|v| v.to_le_bytes()));
     let tmp = file.with_extension("tmp");
-    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &file)).map_err(|e| format!("{}: {e}", file.display()))
+    std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// Logit al que se baja una ventana marcada como falso positivo (probabilidad ≈ 0,02).
-const FALSE_POSITIVE_LOGIT: f32 = -4.0;
+/// Añade una ventana a `extra_neg_embeddings.bin`: el usuario la marcó como falso positivo y
+/// las próximas calibraciones la tendrán en cuenta. Vale para cualquier frase.
+pub fn add_extra_negative(paths: &Paths, window: &[f32]) -> Result<(), String> {
+    append_window(&paths.extra_negatives(), window)
+}
 
-/// Aprende de un falso positivo sin reentrenar: guarda la ventana como negativo para futuros
-/// entrenamientos y corrige al momento el modelo de la frase personalizada activa (y su copia
-/// en la biblioteca de frases, para que no se pierda al volver a activarla). Devuelve `false`
-/// si no hay frase personalizada (el modelo por defecto no se puede corregir).
-pub fn learn_false_positive(paths: &Paths, window: &[f32]) -> Result<bool, String> {
-    add_extra_negative(paths, window)?;
-    let active = paths.custom_model();
-    if !active.exists() {
-        return Ok(false);
+/// Archivo con las ventanas positivas reales de una frase (clips marcados como correctos y
+/// dudas confirmadas). Es de cada frase porque lo que es positivo para una no lo es para otra.
+pub fn phrase_positives(paths: &Paths, phrase: &str) -> PathBuf {
+    paths.data_dir.join("voice_phrases").join(phrase).join("extra_pos_embeddings.bin")
+}
+
+/// Añade una ventana positiva real a la frase `phrase`.
+pub fn add_extra_positive(paths: &Paths, phrase: &str, window: &[f32]) -> Result<(), String> {
+    append_window(&phrase_positives(paths, phrase), window)
+}
+
+/// Escribe PCM mono a 16 kHz (escala i16) como WAV de 16 bits con cabecera de 44 bytes.
+pub fn write_wav(path: &Path, pcm: &[f32]) -> Result<(), String> {
+    let rate = 16_000u32;
+    let data_len = (pcm.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + pcm.len() * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for v in pcm {
+        bytes.extend_from_slice(&(v.clamp(-32768.0, 32767.0) as i16).to_le_bytes());
     }
-    let fix = |file: &Path| -> Result<(), String> {
-        let mut model = LinearModel::load(file)?;
-        model.unlearn(window, FALSE_POSITIVE_LOGIT);
-        let tmp = file.with_extension("tmp");
-        model.save(&tmp)?;
-        std::fs::rename(&tmp, file).map_err(|e| format!("{}: {e}", file.display()))
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Lee un WAV escrito por [`write_wav`] (cabecera de 44 bytes).
+pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let data = bytes.get(44..).ok_or_else(|| format!("{} está vacío", path.display()))?;
+    Ok(data.as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b))).collect())
+}
+
+// --- Dudas: momentos en que el detector dudó sin llegar a disparar ----------------------------
+//
+// El hilo de voz guarda unos segundos de audio del micro cuando la probabilidad sube a la zona
+// de duda y vuelve a bajar sin disparar. El usuario los escucha en el hub y dice si dijo la
+// frase («sí») o no («no»). Al reentrenar, los «sí» pasan a ser positivos reales de la frase
+// activa y los «no», negativos.
+
+/// Audio guardado por duda: el detector ve la frase en los últimos 1,3 s y necesita ~1 s antes
+/// para llenar el espectrograma.
+pub const DOUBT_SAMPLES: usize = 16_000 * 3;
+/// Probabilidad mínima para que un momento cuente como duda.
+pub const DOUBT_MIN_PROB: f32 = 0.3;
+/// Máximo de dudas sin revisar que se conservan (se borran las más antiguas).
+const DOUBT_MAX: usize = 30;
+/// Cuánto vive una duda sin revisar.
+const DOUBT_LIFE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+/// Segundos mínimos entre dos dudas guardadas, para no llenar la carpeta con una charla larga.
+pub const DOUBT_GAP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Carpeta de las dudas, junto a `config.toml`.
+pub fn doubts_dir(paths: &Paths) -> PathBuf {
+    paths.data_dir.join("voice_doubts")
+}
+
+/// Una duda guardada: su archivo, cuándo ocurrió y, si el usuario ya la revisó, su respuesta.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Doubt {
+    pub path: PathBuf,
+    /// Segundos desde 1970.
+    pub when: u64,
+    /// `Some(true)`: dijo la frase; `Some(false)`: no la dijo; `None`: sin revisar.
+    pub said: Option<bool>,
+}
+
+fn parse_doubt(path: PathBuf) -> Option<Doubt> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".wav")?.to_string();
+    let rest = name.strip_prefix("duda_")?;
+    let (secs, label) = match rest.split_once('.') {
+        Some((secs, label)) => (secs, Some(label)),
+        None => (rest, None),
     };
-    // La copia de la biblioteca primero: si falla, el modelo activo no cambia.
-    let root = paths.data_dir.join("voice_phrases");
-    if let Ok(name) = std::fs::read_to_string(root.join("active.txt")) {
-        let copy = root.join(name.trim()).join("model.bin");
-        if copy.exists() {
-            fix(&copy)?;
+    let said = match label {
+        None => None,
+        Some("si") => Some(true),
+        Some("no") => Some(false),
+        Some(_) => return None,
+    };
+    Some(Doubt { when: secs.parse().ok()?, said, path })
+}
+
+/// Las dudas guardadas, de la más reciente a la más antigua.
+pub fn list_doubts(paths: &Paths) -> Vec<Doubt> {
+    let mut all: Vec<Doubt> = std::fs::read_dir(doubts_dir(paths)).into_iter().flatten().flatten().filter_map(|e| parse_doubt(e.path())).collect();
+    all.sort_by_key(|d| std::cmp::Reverse(d.when));
+    all
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Borra las dudas sin revisar que caducaron y las que sobran de [`DOUBT_MAX`]. Las revisadas
+/// se conservan hasta que el reentrenamiento las absorbe.
+pub fn prune_doubts(paths: &Paths) {
+    let now = unix_now();
+    let mut pending: Vec<Doubt> = list_doubts(paths).into_iter().filter(|d| d.said.is_none()).collect();
+    for (i, d) in pending.drain(..).enumerate() {
+        if i >= DOUBT_MAX || now.saturating_sub(d.when) > DOUBT_LIFE.as_secs() {
+            let _ = std::fs::remove_file(d.path);
         }
     }
-    fix(&active)?;
-    Ok(true)
+}
+
+/// Guarda el audio de una duda y limpia las antiguas. Devuelve su archivo.
+pub fn save_doubt(paths: &Paths, pcm: &[f32]) -> Result<PathBuf, String> {
+    let dir = doubts_dir(paths);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut when = unix_now();
+    // Dos dudas en el mismo segundo no se pisan.
+    while dir.join(format!("duda_{when}.wav")).exists() {
+        when += 1;
+    }
+    let file = dir.join(format!("duda_{when}.wav"));
+    write_wav(&file, pcm)?;
+    prune_doubts(paths);
+    Ok(file)
+}
+
+/// Anota la respuesta del usuario a una duda (renombra el archivo).
+pub fn label_doubt(doubt: &Doubt, said: bool) -> Result<(), String> {
+    let target = doubt.path.with_file_name(format!("duda_{}.{}.wav", doubt.when, if said { "si" } else { "no" }));
+    std::fs::rename(&doubt.path, &target).map_err(|e| format!("{}: {e}", doubt.path.display()))
+}
+
+/// Borra una duda sin aprender de ella.
+pub fn discard_doubt(doubt: &Doubt) {
+    let _ = std::fs::remove_file(&doubt.path);
+}
+
+/// Ventanas de 16×96 que terminan en el final del audio y en los 2 embeddings anteriores
+/// (la duda se guarda justo en el momento de máxima probabilidad, con la frase al final).
+fn tail_windows(features: &mut Features, pcm: &[f32]) -> Result<Vec<f32>, String> {
+    features.reset();
+    let mut embeddings = Vec::new();
+    for block in pcm.as_chunks::<CHUNK>().0 {
+        features.push(block)?;
+        embeddings.extend_from_slice(features.latest());
+    }
+    let total = embeddings.len() / EMB_DIM;
+    if total < WARMUP + EMB_FRAMES {
+        return Err("el audio de la duda es demasiado corto".into());
+    }
+    let last = total - EMB_FRAMES;
+    let mut out = Vec::new();
+    for start in last.saturating_sub(SHIFTS).max(WARMUP)..=last {
+        out.extend_from_slice(&embeddings[start * EMB_DIM..(start + EMB_FRAMES) * EMB_DIM]);
+    }
+    Ok(out)
+}
+
+/// Convierte las dudas ya revisadas en ventanas de entrenamiento y borra su audio: las de «sí»
+/// van a los positivos de `phrase` y las de «no» a los falsos positivos. Devuelve cuántas de
+/// cada tipo se absorbieron.
+pub fn absorb_doubts(paths: &Paths, features: &mut Features, phrase: &str) -> (usize, usize) {
+    let (mut yes, mut no) = (0, 0);
+    for doubt in list_doubts(paths) {
+        let Some(said) = doubt.said else { continue };
+        let result = read_wav(&doubt.path).and_then(|pcm| tail_windows(features, &pcm)).and_then(|windows| {
+            for w in windows.as_chunks::<FEATURES>().0 {
+                if said {
+                    add_extra_positive(paths, phrase, w)?;
+                } else {
+                    add_extra_negative(paths, w)?;
+                }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&doubt.path);
+                if said { yes += 1 } else { no += 1 }
+            }
+            Err(e) => tracing::warn!("voz: no se pudo aprender de la duda {}: {e}", doubt.path.display()),
+        }
+    }
+    (yes, no)
+}
+
+/// Qué pasó al reentrenar una frase con lo aprendido en el uso real.
+pub struct Retrained {
+    pub report: Report,
+    /// Dudas confirmadas como frase y como no frase que se sumaron.
+    pub doubts_yes: usize,
+    pub doubts_no: usize,
+    /// `false` si el modelo nuevo no reconoce bien tus tomas y se ha conservado el anterior.
+    pub applied: bool,
+}
+
+/// Mínimo de tomas que el modelo nuevo debe seguir reconociendo (3 de cada 4) para sustituir
+/// al anterior.
+fn takes_ok(report: &Report) -> bool {
+    report.takes_detected * 4 >= report.takes * 3
+}
+
+/// Reentrena la frase activa con sus tomas, los positivos y negativos reales y las dudas ya
+/// revisadas. Solo sustituye el modelo (en `voice_phrases\<frase>\model.bin` y en
+/// `custom_wakeword.bin`) si sigue reconociendo tus tomas; si no, deja el anterior.
+pub fn retrain_phrase(paths: &Paths, phrase: &str, takes: &[Vec<f32>]) -> Result<Retrained, String> {
+    let dir = paths.data_dir.join("voice_phrases").join(phrase);
+    let (mut yes, mut no) = (0, 0);
+    // Las dudas se convierten en ventanas con los mismos modelos que usa el entrenamiento.
+    if list_doubts(paths).iter().any(|d| d.said.is_some()) {
+        let mut features = Features::new(paths)?;
+        (yes, no) = absorb_doubts(paths, &mut features, phrase);
+    }
+    let tmp = dir.join("model.tmp");
+    let report = train_with_extra(paths, takes, Some(&phrase_positives(paths, phrase)), &tmp)?;
+    if !takes_ok(&report) {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(Retrained { report, doubts_yes: yes, doubts_no: no, applied: false });
+    }
+    let model = LinearModel::load(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    model.save(&dir.join("model.bin"))?;
+    model.save(&paths.custom_model())?;
+    Ok(Retrained { report, doubts_yes: yes, doubts_no: no, applied: true })
 }
 
 const MONITOR_FLAG: &str = "voice_monitor.flag";
@@ -512,14 +729,72 @@ mod tests {
     }
 
     #[test]
-    fn unlearn_lowers_the_window_without_breaking_the_others() {
-        let mut model = LinearModel { w: vec![0.01; FEATURES], b: 0.0 };
-        let bad: Vec<f32> = (0..FEATURES).map(|i| ((i % 7) as f32) * 0.3).collect();
-        let other: Vec<f32> = (0..FEATURES).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let before_other = model.predict(&other);
-        assert!(model.predict(&bad) > 0.9);
-        model.unlearn(&bad, FALSE_POSITIVE_LOGIT);
-        assert!(model.predict(&bad) < 0.03);
-        assert!((model.predict(&other) - before_other).abs() < 0.2);
+    fn doubts_are_listed_labeled_and_discarded() {
+        let dir = std::env::temp_dir().join("poro_test_doubts");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
+        assert!(list_doubts(&paths).is_empty());
+        let pcm: Vec<f32> = (0..DOUBT_SAMPLES).map(|i| (i % 100) as f32).collect();
+        let a = save_doubt(&paths, &pcm).unwrap();
+        let b = save_doubt(&paths, &pcm).unwrap();
+        assert_ne!(a, b, "dos dudas seguidas no se pisan");
+        assert_eq!(read_wav(&a).unwrap(), pcm);
+        let doubts = list_doubts(&paths);
+        assert_eq!(doubts.len(), 2);
+        assert!(doubts.iter().all(|d| d.said.is_none()));
+        label_doubt(&doubts[0], true).unwrap();
+        discard_doubt(&doubts[1]);
+        let after = list_doubts(&paths);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].said, Some(true));
+        assert!(after[0].path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_and_surplus_doubts_are_pruned_but_reviewed_ones_stay() {
+        let dir = std::env::temp_dir().join("poro_test_doubts_prune");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
+        let folder = doubts_dir(&paths);
+        std::fs::create_dir_all(&folder).unwrap();
+        let now = unix_now();
+        let old = now - DOUBT_LIFE.as_secs() - 100;
+        std::fs::write(folder.join(format!("duda_{old}.wav")), b"x").unwrap();
+        std::fs::write(folder.join(format!("duda_{old}.si.wav")), b"x").unwrap();
+        for i in 0..(DOUBT_MAX as u64 + 5) {
+            std::fs::write(folder.join(format!("duda_{}.wav", now - 10 - i)), b"x").unwrap();
+        }
+        prune_doubts(&paths);
+        let left = list_doubts(&paths);
+        assert_eq!(left.iter().filter(|d| d.said.is_none()).count(), DOUBT_MAX);
+        assert!(left.iter().any(|d| d.said == Some(true) && d.when == old), "las revisadas no caducan");
+        assert!(left.iter().all(|d| d.said.is_some() || d.when != old));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn positives_are_kept_per_phrase() {
+        let dir = std::env::temp_dir().join("poro_test_positives");
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths { runtime_dll: dir.clone(), model_dir: dir.clone(), data_dir: dir.clone() };
+        std::fs::create_dir_all(dir.join("voice_phrases").join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("voice_phrases").join("b")).unwrap();
+        add_extra_positive(&paths, "a", &vec![0.5; FEATURES]).unwrap();
+        add_extra_positive(&paths, "a", &vec![0.7; FEATURES]).unwrap();
+        assert_eq!(load_negatives(&phrase_positives(&paths, "a")).unwrap().len(), 2 * FEATURES);
+        assert!(!phrase_positives(&paths, "b").exists());
+        assert!(add_extra_positive(&paths, "a", &[1.0; 3]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_model_must_still_recognize_most_takes() {
+        let r = |takes, takes_detected| Report { positives: 0, negatives: 0, positive_mean: 0.0, negative_false_rate: 0.0, takes, takes_detected };
+        assert!(takes_ok(&r(8, 8)));
+        assert!(takes_ok(&r(8, 6)));
+        assert!(!takes_ok(&r(8, 5)));
+        assert!(!takes_ok(&r(8, 0)));
     }
 }

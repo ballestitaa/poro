@@ -203,6 +203,42 @@ fn deactivate(paths: &Paths) -> Result<(), String> {
     custom::remove_custom(paths)
 }
 
+/// Reentrena en segundo plano la frase activa con lo aprendido en el uso real: clips marcados
+/// como correctos o falsos positivos y dudas ya revisadas. `None` si no hay frase personalizada
+/// activa (con «poro clipea eso» por defecto no hay nada que reentrenar).
+pub fn start_retrain(paths: &Paths) -> Option<mpsc::Receiver<Result<custom::Retrained, String>>> {
+    let name = active_phrase(&paths.data_dir)?;
+    let paths = paths.clone();
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new().name("voice-retrain".into()).spawn(move || {
+        let dir = phrases_root(&paths.data_dir).join(&name);
+        let takes: Result<Vec<Vec<f32>>, String> = (0..TAKES).map(|i| read_wav(&take_path(&dir, i))).collect();
+        let _ = tx.send(takes.and_then(|t| custom::retrain_phrase(&paths, &name, &t)));
+    });
+    Some(rx)
+}
+
+/// Texto para el usuario (y si es un error) con el resultado de [`start_retrain`].
+pub fn retrain_message(result: Result<custom::Retrained, String>) -> (String, bool) {
+    match result {
+        Err(e) => (format!("No se pudo reentrenar: {e}"), true),
+        Ok(r) if !r.applied => (
+            format!(
+                "No he cambiado tu frase: el modelo nuevo solo reconocía {} de tus {} tomas. Se queda el anterior; regraba las tomas que suenen distinto.",
+                r.report.takes_detected, r.report.takes
+            ),
+            true,
+        ),
+        Ok(r) => {
+            let mut text = "Aprendido: tu frase se ha reentrenado y la bandeja la recargará en unos segundos.".to_string();
+            if r.doubts_yes + r.doubts_no > 0 {
+                text.push_str(&format!(" Se han usado {} dudas confirmadas y {} descartadas como frase.", r.doubts_yes, r.doubts_no));
+            }
+            (text, false)
+        }
+    }
+}
+
 /// Qué se está haciendo con el micrófono dentro del editor.
 enum Rec {
     Idle,
@@ -233,6 +269,10 @@ enum Act {
     Record(usize),
     Play(usize),
     Save,
+    PlayDoubt(usize),
+    LabelDoubt(usize, bool),
+    DiscardDoubt(usize),
+    Retrain,
 }
 
 pub struct Modal {
@@ -245,6 +285,10 @@ pub struct Modal {
     confirm_delete: Option<String>,
     /// Aviso o error para el usuario (toma sin voz, fallo al entrenar…).
     message: Option<(String, bool)>,
+    /// Dudas guardadas por el detector (de la más reciente a la más antigua).
+    doubts: Vec<custom::Doubt>,
+    /// Reentrenamiento en marcha con lo aprendido en el uso real.
+    retrain: Option<mpsc::Receiver<Result<custom::Retrained, String>>>,
 }
 
 impl Modal {
@@ -252,7 +296,8 @@ impl Modal {
         let device = config.and_then(|c| c.tracks.iter().find(|t| t.kind == TrackKind::Microphone)).and_then(|t| t.device.clone());
         let paths = Paths::beside_exe();
         let phrases = list_phrases(&paths.data_dir);
-        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None }
+        let doubts = custom::list_doubts(&paths);
+        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -338,9 +383,10 @@ impl Modal {
             }
         };
         let (paths, out) = (self.paths.clone(), dir.join("model.bin"));
+        let extra = custom::phrase_positives(&paths, &name);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("voice-train".into()).spawn(move || {
-            let _ = tx.send(custom::train_to(&paths, &takes, &out));
+            let _ = tx.send(custom::train_with_extra(&paths, &takes, Some(&extra), &out));
         });
         self.message = None;
         self.rec = Rec::Training(rx);
@@ -369,8 +415,47 @@ impl Modal {
         }
     }
 
+    fn poll_retrain(&mut self) {
+        let Some(rx) = &self.retrain else { return };
+        let result = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("el reentrenamiento se interrumpió".into()),
+        };
+        self.retrain = None;
+        self.doubts = custom::list_doubts(&self.paths);
+        self.message = Some(retrain_message(result));
+    }
+
     fn apply(&mut self, act: Act) {
         match act {
+            Act::PlayDoubt(i) => {
+                if let Some(d) = self.doubts.get(i) {
+                    play(&d.path);
+                }
+            }
+            Act::LabelDoubt(i, said) => {
+                if let Some(d) = self.doubts.get(i) {
+                    if let Err(e) = custom::label_doubt(d, said) {
+                        self.message = Some((e, true));
+                    }
+                }
+                self.doubts = custom::list_doubts(&self.paths);
+            }
+            Act::DiscardDoubt(i) => {
+                if let Some(d) = self.doubts.get(i) {
+                    custom::discard_doubt(d);
+                }
+                self.doubts = custom::list_doubts(&self.paths);
+            }
+            Act::Retrain => {
+                stop_playing();
+                self.message = None;
+                self.retrain = start_retrain(&self.paths);
+                if self.retrain.is_none() {
+                    self.message = Some(("No hay una frase personalizada activa que reentrenar.".into(), true));
+                }
+            }
             Act::Activate(name) => {
                 self.message = Some(match activate(&self.paths.data_dir, &name) {
                     Ok(()) => (format!("«{name}» activada. La bandeja la recargará en unos segundos."), false),
@@ -453,6 +538,9 @@ impl Modal {
                 });
             });
         }
+        if active.is_some() {
+            self.doubts_ui(ui, &mut act);
+        }
         ui.add_space(10.0);
         if action_button(ui, ic::MIC, "Nueva frase", 200.0, Kind::Primary).clicked() {
             act = Some(Act::New);
@@ -464,6 +552,75 @@ impl Modal {
             act = Some(Act::UseDefault);
         }
         act
+    }
+
+    /// Lista de dudas guardadas: se escuchan y se responde si dijiste la frase o no.
+    fn doubts_ui(&self, ui: &mut egui::Ui, act: &mut Option<Act>) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("Dudas del detector").strong());
+        ui.label(
+            RichText::new("Momentos en que Poro dudó sin guardar clip. Escúchalos y di si dijiste tu frase: así aprende de tu voz en partida.")
+                .color(MUTED)
+                .small(),
+        );
+        let busy = self.retrain.is_some() || !matches!(self.rec, Rec::Idle);
+        let reviewed = self.doubts.iter().filter(|d| d.said.is_some()).count();
+        if self.doubts.is_empty() {
+            ui.label(RichText::new("No hay dudas guardadas.").color(MUTED));
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        for (i, d) in self.doubts.iter().enumerate() {
+            ui.horizontal(|ui| {
+                let ago = now.saturating_sub(d.when);
+                let when = if ago < 90 {
+                    "hace unos segundos".to_string()
+                } else if ago < 3600 {
+                    format!("hace {} min", ago / 60)
+                } else if ago < 86_400 {
+                    format!("hace {} h", ago / 3600)
+                } else {
+                    format!("hace {} días", ago / 86_400)
+                };
+                ui.label(when);
+                match d.said {
+                    Some(true) => ui.label(RichText::new("→ sí la dije").color(GOOD)),
+                    Some(false) => ui.label(RichText::new("→ no la dije").color(MUTED)),
+                    None => ui.label(""),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Descartar")).clicked() {
+                        *act = Some(Act::DiscardDoubt(i));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("No la dije")).clicked() {
+                        *act = Some(Act::LabelDoubt(i, false));
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Sí la dije")).clicked() {
+                        *act = Some(Act::LabelDoubt(i, true));
+                    }
+                    if ui.button("▶").clicked() {
+                        *act = Some(Act::PlayDoubt(i));
+                    }
+                });
+            });
+        }
+        ui.add_space(6.0);
+        if self.retrain.is_some() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label("Reentrenando…");
+            });
+        } else if ui
+            .add_enabled(!busy, egui::Button::new("Reentrenar con lo aprendido"))
+            .on_hover_text("Suma tus respuestas, los clips marcados y tus tomas, y solo cambia la frase si sigue reconociéndote")
+            .clicked()
+        {
+            *act = Some(Act::Retrain);
+        }
+        if reviewed > 0 {
+            ui.label(RichText::new(format!("{reviewed} respuestas listas para usar al reentrenar.")).color(MUTED).small());
+        }
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) -> Option<Act> {
@@ -555,6 +712,7 @@ impl Modal {
         custom::mark_training(&self.paths);
         self.poll_take();
         self.poll_training();
+        self.poll_retrain();
         let mut open = true;
         let mut act = None;
         egui::Window::new("Entrenar frase de voz").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {

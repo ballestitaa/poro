@@ -242,23 +242,67 @@ pub fn check(paths: &Paths) -> Result<(), String> {
     Detector::new(paths).map(drop)
 }
 
+/// Vigila los momentos en que la probabilidad sube a la zona de duda y vuelve a bajar sin
+/// disparar. Guarda el audio del instante de máxima probabilidad para que el usuario diga, en el
+/// hub, si dijo la frase o no (ver `custom::list_doubts`).
+#[derive(Default)]
+struct DoubtWatcher {
+    peak: f32,
+    snapshot: Vec<f32>,
+    /// La racha actual llegó al umbral (disparó o estaba en espera): no es una duda.
+    dismissed: bool,
+    last_saved: Option<Instant>,
+}
+
+impl DoubtWatcher {
+    /// `recent` son los últimos [`custom::DOUBT_SAMPLES`] del micro, incluido el bloque actual.
+    /// Devuelve el audio que hay que guardar cuando acaba una racha dudosa.
+    fn update(&mut self, prob: f32, threshold: f32, ignore: bool, recent: &[f32], now: Instant) -> Option<Vec<f32>> {
+        if prob >= custom::DOUBT_MIN_PROB {
+            if ignore || prob >= threshold {
+                self.dismissed = true;
+                self.peak = 0.0;
+                self.snapshot.clear();
+            } else if !self.dismissed && prob > self.peak && recent.len() == custom::DOUBT_SAMPLES {
+                self.peak = prob;
+                self.snapshot.clear();
+                self.snapshot.extend_from_slice(recent);
+            }
+            return None;
+        }
+        let snapshot = std::mem::take(&mut self.snapshot);
+        let (peak, dismissed) = (self.peak, self.dismissed);
+        (self.peak, self.dismissed) = (0.0, false);
+        if dismissed || peak <= 0.0 || snapshot.is_empty() {
+            return None;
+        }
+        // Una duda sin voz (ruido, un golpe en la mesa) no sirve para aprender.
+        let tail = &snapshot[snapshot.len() - EMB_FRAMES * CHUNK..];
+        if custom::rms(tail) < custom::MIN_VOICE_RMS || self.last_saved.is_some_and(|t| now.duration_since(t) < custom::DOUBT_GAP) {
+            return None;
+        }
+        self.last_saved = Some(now);
+        Some(snapshot)
+    }
+}
+
 /// Quien recibe el aviso de disparo: la ventana de 16×96 embeddings que lo provocó.
 pub type OnTrigger = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
 /// Arranca el hilo. `on_trigger` guarda el clip.
-pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: OnTrigger, threshold: f32) -> VoiceHandle {
+pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: OnTrigger, threshold: f32, save_doubts: bool) -> VoiceHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let threshold = Arc::new(AtomicU32::new(threshold.to_bits()));
     let live = threshold.clone();
     let join = thread::Builder::new()
         .name("voice-trigger".into())
-        .spawn(move || listen(&paths, tap, &on_trigger, &flag, &live))
+        .spawn(move || listen(&paths, tap, &on_trigger, &flag, &live, save_doubts))
         .expect("spawn");
     VoiceHandle { stop, threshold, join: Some(join) }
 }
 
-fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, stop: &AtomicBool, threshold: &AtomicU32) {
+fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, stop: &AtomicBool, threshold: &AtomicU32, save_doubts: bool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
@@ -274,6 +318,13 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, s
     } else {
         tracing::info!("voz: escuchando «poro clipea eso»");
     }
+    // Las dudas solo sirven para la frase personalizada: son lo que se reentrena.
+    let save_doubts = save_doubts && detector.is_custom();
+    if save_doubts {
+        custom::prune_doubts(paths);
+    }
+    let mut doubts = DoubtWatcher::default();
+    let mut recent: Vec<f32> = Vec::with_capacity(custom::DOUBT_SAMPLES + CHUNK);
     let mut trigger = Trigger::default();
     let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
     let (mut acc, mut acc_n) = (0i32, 0u8);
@@ -304,12 +355,27 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, s
                     if custom::monitor_active(paths) {
                         custom::publish_level(paths, prob);
                     }
-                    if trigger.update(prob, Instant::now(), f32::from_bits(threshold.load(Relaxed))) {
-                        if custom::is_training(paths) {
+                    let limit = f32::from_bits(threshold.load(Relaxed));
+                    let now = Instant::now();
+                    let training = custom::is_training(paths);
+                    let fired = trigger.update(prob, now, limit);
+                    if fired {
+                        if training {
                             tracing::info!("voz: frase detectada mientras se entrena; se ignora");
                         } else {
                             tracing::info!("voz: frase detectada ({prob:.2})");
                             on_trigger(detector.window());
+                        }
+                    }
+                    if save_doubts {
+                        recent.extend_from_slice(&block);
+                        let excess = recent.len().saturating_sub(custom::DOUBT_SAMPLES);
+                        recent.drain(..excess);
+                        if let Some(audio) = doubts.update(prob, limit, fired || training, &recent, now) {
+                            match custom::save_doubt(paths, &audio) {
+                                Ok(file) => tracing::info!("voz: duda guardada: {}", file.display()),
+                                Err(e) => tracing::warn!("voz: no se pudo guardar la duda: {e}"),
+                            }
                         }
                     }
                 }
@@ -355,5 +421,44 @@ mod tests {
         }
         let fired = (0..3).map(|_| t.update(0.7, t0, 0.5)).last().unwrap();
         assert!(fired, "con un umbral más bajo la misma probabilidad dispara");
+    }
+
+    /// Audio con voz (cuadrada fuerte) de la longitud de una duda.
+    fn voiced() -> Vec<f32> {
+        (0..custom::DOUBT_SAMPLES).map(|i| if i % 2 == 0 { 3000.0 } else { -3000.0 }).collect()
+    }
+
+    #[test]
+    fn doubt_is_saved_when_the_probability_rises_and_falls_without_firing() {
+        let (mut w, t0, audio) = (DoubtWatcher::default(), Instant::now(), voiced());
+        assert!(w.update(0.1, 0.65, false, &audio, t0).is_none());
+        assert!(w.update(0.4, 0.65, false, &audio, t0).is_none());
+        assert!(w.update(0.55, 0.65, false, &audio, t0).is_none());
+        let saved = w.update(0.1, 0.65, false, &audio, t0).expect("duda");
+        assert_eq!(saved.len(), custom::DOUBT_SAMPLES);
+        assert!(w.update(0.1, 0.65, false, &audio, t0).is_none(), "una duda se guarda una sola vez");
+    }
+
+    #[test]
+    fn a_streak_that_reached_the_threshold_is_not_a_doubt() {
+        let (mut w, t0, audio) = (DoubtWatcher::default(), Instant::now(), voiced());
+        w.update(0.5, 0.65, false, &audio, t0);
+        w.update(0.9, 0.65, true, &audio, t0);
+        w.update(0.5, 0.65, false, &audio, t0);
+        assert!(w.update(0.1, 0.65, false, &audio, t0).is_none());
+    }
+
+    #[test]
+    fn doubts_without_voice_or_too_close_together_are_dropped() {
+        let (mut w, t0, audio) = (DoubtWatcher::default(), Instant::now(), voiced());
+        let silence = vec![1.0f32; custom::DOUBT_SAMPLES];
+        w.update(0.5, 0.65, false, &silence, t0);
+        assert!(w.update(0.1, 0.65, false, &silence, t0).is_none(), "sin voz no sirve");
+        w.update(0.5, 0.65, false, &audio, t0);
+        assert!(w.update(0.1, 0.65, false, &audio, t0).is_some());
+        w.update(0.5, 0.65, false, &audio, t0 + Duration::from_secs(5));
+        assert!(w.update(0.1, 0.65, false, &audio, t0 + Duration::from_secs(5)).is_none(), "demasiado seguida");
+        w.update(0.5, 0.65, false, &audio, t0 + Duration::from_secs(40));
+        assert!(w.update(0.1, 0.65, false, &audio, t0 + Duration::from_secs(40)).is_some());
     }
 }
