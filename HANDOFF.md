@@ -271,3 +271,8 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Favoritos protegidos**: el hub ya no deja eliminar un clip favorito (botón desactivado con aviso; hay que quitar antes la estrella).
 - **Detalle del clip responsive**: el panel de detalles se adapta al ancho (240–310 px), se desplaza si la ventana es baja, las acciones van arriba y los datos abajo, «Eliminar» comparte fila con «Mostrar en la carpeta», las pistas ceden altura al vídeo y la ayuda de teclas se oculta si no cabe. Comprobado con capturas a 1360×860 y 990×610.
 - **Sin verificar**: el medidor y el slider con la bandeja grabando de verdad, que el auto-borrado dispare solo en la bandeja (solo hay pruebas unitarias y una con carpetas temporales), el botón de falso positivo con un clip real por voz, y «Copiar para Discord» pegado en Discord de verdad.
+
+## Versión 2.3.1: búsqueda manual de actualizaciones
+
+- Los ajustes (sección «Acerca de») tienen el botón «Buscar actualizaciones»: consulta GitHub y, si hay versión nueva, muestra «Actualizar ahora», que descarga el instalador y lo ejecuta (`update::download_and_install`). La comprobación automática no cambia (hub al abrirse; bandeja al minuto de arrancar y cada 6 horas).
+- Sin verificar: el botón con clics reales y la actualización completa desde los ajustes.

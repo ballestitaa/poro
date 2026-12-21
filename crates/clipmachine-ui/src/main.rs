@@ -69,7 +69,18 @@ impl Section {
     }
 }
 
+/// Resultado de la búsqueda manual de actualizaciones.
+enum UpdateCheck {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(clipmachine_core::update::Release),
+    Installing,
+    Failed(String),
+}
+
 struct App {
+    update: std::sync::Arc<std::sync::Mutex<UpdateCheck>>,
     logo: egui::TextureHandle,
     section_since: std::time::Instant,
     shown_section: Section,
@@ -112,6 +123,7 @@ impl App {
     fn new(path: PathBuf, logo: egui::TextureHandle) -> Self {
         let cfg = Config::load(&path).unwrap_or_default();
         Self {
+            update: std::sync::Arc::new(std::sync::Mutex::new(UpdateCheck::Idle)),
             logo,
             section_since: std::time::Instant::now(),
             shown_section: Section::Clips,
@@ -502,6 +514,59 @@ impl eframe::App for App {
                     row(ui, "Versión", |ui| {
                         ui.label(RichText::new(env!("CARGO_PKG_VERSION")).strong().color(Color32::WHITE));
                     });
+                    ui.add_space(6.0);
+                    let state = self.update.clone();
+                    let mut st = state.lock().unwrap();
+                    let busy = matches!(*st, UpdateCheck::Checking | UpdateCheck::Installing);
+                    match &*st {
+                        UpdateCheck::Checking => {
+                            ui.label(RichText::new("Buscando…").color(MUTED));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                        }
+                        UpdateCheck::UpToDate => {
+                            ui.label(RichText::new("Tienes la última versión.").color(Color32::from_rgb(80, 200, 120)));
+                        }
+                        UpdateCheck::Available(r) => {
+                            ui.label(RichText::new(format!("Hay una versión nueva: {}", r.version)).color(Color32::WHITE));
+                        }
+                        UpdateCheck::Installing => {
+                            ui.label(RichText::new("Instalando: Poro se cerrará y volverá a abrirse solo.").color(MUTED));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                        }
+                        UpdateCheck::Failed(e) => {
+                            ui.label(RichText::new(e).color(Color32::from_rgb(235, 100, 100)));
+                        }
+                        UpdateCheck::Idle => {}
+                    }
+                    ui.add_space(6.0);
+                    let available = if let UpdateCheck::Available(r) = &*st { Some(r.clone()) } else { None };
+                    let ctx = ui.ctx().clone();
+                    if let Some(r) = available {
+                        if ui.add(egui::Button::new(RichText::new("Actualizar ahora").strong()).min_size(egui::vec2(200.0, 28.0))).clicked() {
+                            *st = UpdateCheck::Installing;
+                            let state = self.update.clone();
+                            std::thread::spawn(move || {
+                                let res = clipmachine_core::update::download_and_install(&r);
+                                *state.lock().unwrap() = match res {
+                                    Ok(()) => UpdateCheck::UpToDate,
+                                    Err(e) => UpdateCheck::Failed(e),
+                                };
+                                ctx.request_repaint();
+                            });
+                        }
+                    } else if ui.add_enabled(!busy, egui::Button::new("Buscar actualizaciones").min_size(egui::vec2(200.0, 28.0))).clicked() {
+                        *st = UpdateCheck::Checking;
+                        let state = self.update.clone();
+                        std::thread::spawn(move || {
+                            let res = match clipmachine_core::update::latest() {
+                                None => UpdateCheck::Failed("No se pudo consultar GitHub: comprueba tu conexión.".into()),
+                                Some(r) if clipmachine_core::update::is_newer(env!("CARGO_PKG_VERSION"), &r.version) => UpdateCheck::Available(r),
+                                Some(_) => UpdateCheck::UpToDate,
+                            };
+                            *state.lock().unwrap() = res;
+                            ctx.request_repaint();
+                        });
+                    }
                 });
                     }
                     Section::Tracks => {
