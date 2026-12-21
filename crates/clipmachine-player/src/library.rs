@@ -46,7 +46,9 @@ fn path_key(p: &Path) -> String {
 
 /// Identificador estable de un clip para la caché: ruta, tamaño y fecha de modificación.
 fn cache_key(path: &Path, size: u64, modified: SystemTime) -> u64 {
-    let secs = modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let secs = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in format!("{}|{size}|{secs}", path_key(path)).bytes() {
         h ^= u64::from(b);
@@ -57,12 +59,19 @@ fn cache_key(path: &Path, size: u64, modified: SystemTime) -> u64 {
 
 fn read_png(path: &Path) -> Option<egui::ColorImage> {
     let file = fs::File::open(path).ok()?;
-    let mut reader = png::Decoder::new(std::io::BufReader::new(file)).read_info().ok()?;
+    let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
     let rgba: Vec<u8> = match info.color_type {
-        png::ColorType::Rgb => buf[..info.buffer_size()].as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => buf[..info.buffer_size()]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
         png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
         _ => return None,
     };
@@ -70,7 +79,12 @@ fn read_png(path: &Path) -> Option<egui::ColorImage> {
 }
 
 fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Option<()> {
-    let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| [p[0], p[1], p[2]])
+        .collect();
     let file = fs::File::create(path).ok()?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
     enc.set_color(png::ColorType::Rgb);
@@ -80,7 +94,12 @@ fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Option<()> {
 }
 
 /// Hilo que prepara miniaturas: primero busca en la caché y, si no hay, decodifica un fotograma.
-fn worker(cache_dir: Option<PathBuf>, jobs: &Receiver<(PathBuf, u64)>, done: &Sender<Done>, repaint: &(dyn Fn() + Send)) {
+fn worker(
+    cache_dir: Option<PathBuf>,
+    jobs: &Receiver<(PathBuf, u64)>,
+    done: &Sender<Done>,
+    repaint: &(dyn Fn() + Send),
+) {
     if video::init_thread().is_err() {
         return;
     }
@@ -91,7 +110,11 @@ fn worker(cache_dir: Option<PathBuf>, jobs: &Receiver<(PathBuf, u64)>, done: &Se
         for e in fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some((key, rest)) = name.split_once('_') {
-                if let (Ok(k), Some(ms)) = (u64::from_str_radix(key, 16), rest.strip_suffix(".png").and_then(|m| m.parse::<u64>().ok())) {
+                if let (Ok(k), Some(ms)) = (
+                    u64::from_str_radix(key, 16),
+                    rest.strip_suffix(".png")
+                        .and_then(|m| m.parse::<u64>().ok()),
+                ) {
                     cached.insert(k, ms);
                 }
             }
@@ -100,7 +123,10 @@ fn worker(cache_dir: Option<PathBuf>, jobs: &Receiver<(PathBuf, u64)>, done: &Se
     while let Ok((path, key)) = jobs.recv() {
         let from_cache = cache_dir.as_ref().and_then(|dir| {
             let ms = *cached.get(&key)?;
-            Some((read_png(&dir.join(format!("{key:016x}_{ms}.png")))?, ms * 1000))
+            Some((
+                read_png(&dir.join(format!("{key:016x}_{ms}.png")))?,
+                ms * 1000,
+            ))
         });
         let (image, duration_us) = if let Some((img, d)) = from_cache {
             (Some(img), d)
@@ -109,11 +135,24 @@ fn worker(cache_dir: Option<PathBuf>, jobs: &Receiver<(PathBuf, u64)>, done: &Se
                 Ok((frame, duration)) => {
                     if let Some(dir) = &cache_dir {
                         let ms = duration / 1000;
-                        if write_png(&dir.join(format!("{key:016x}_{ms}.png")), frame.width, frame.height, &frame.rgba).is_some() {
+                        if write_png(
+                            &dir.join(format!("{key:016x}_{ms}.png")),
+                            frame.width,
+                            frame.height,
+                            &frame.rgba,
+                        )
+                        .is_some()
+                        {
                             cached.insert(key, ms);
                         }
                     }
-                    (Some(egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba)), duration)
+                    (
+                        Some(egui::ColorImage::from_rgba_unmultiplied(
+                            [frame.width, frame.height],
+                            &frame.rgba,
+                        )),
+                        duration,
+                    )
                 }
                 Err(e) => {
                     tracing::warn!("miniatura de {}: {e}", path.display());
@@ -121,7 +160,14 @@ fn worker(cache_dir: Option<PathBuf>, jobs: &Receiver<(PathBuf, u64)>, done: &Se
                 }
             }
         };
-        if done.send(Done { path, image, duration_us }).is_err() {
+        if done
+            .send(Done {
+                path,
+                image,
+                duration_us,
+            })
+            .is_err()
+        {
             return;
         }
         repaint();
@@ -132,13 +178,28 @@ impl Library {
     pub fn new(root: PathBuf, state_dir: &Path, repaint: impl Fn() + Send + 'static) -> Self {
         let favorites_file = state_dir.join("favoritos.txt");
         let favorites = fs::read_to_string(&favorites_file)
-            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_lowercase).collect())
+            .map(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_lowercase)
+                    .collect()
+            })
             .unwrap_or_default();
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let cache_dir = Some(state_dir.join("miniaturas"));
-        let _ = std::thread::Builder::new().name("miniaturas".into()).spawn(move || worker(cache_dir, &jobs_rx, &done_tx, &repaint));
-        Self { root, clips: Vec::new(), favorites, favorites_file, jobs: jobs_tx, done: done_rx }
+        let _ = std::thread::Builder::new()
+            .name("miniaturas".into())
+            .spawn(move || worker(cache_dir, &jobs_rx, &done_tx, &repaint));
+        Self {
+            root,
+            clips: Vec::new(),
+            favorites,
+            favorites_file,
+            jobs: jobs_tx,
+            done: done_rx,
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -169,7 +230,11 @@ impl Library {
     fn save_favorites(&self) {
         let mut lines: Vec<&String> = self.favorites.iter().collect();
         lines.sort();
-        let text = lines.iter().map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        let text = lines
+            .iter()
+            .map(|l| l.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let _ = fs::write(&self.favorites_file, text);
     }
 
@@ -192,24 +257,47 @@ impl Library {
                 if meta.is_dir() {
                     if depth < 1 {
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        let name = if name.eq_ignore_ascii_case("Desktop") { "Escritorio".to_string() } else { name };
+                        let name = if name.eq_ignore_ascii_case("Desktop") {
+                            "Escritorio".to_string()
+                        } else {
+                            name
+                        };
                         stack.push((path, depth + 1, name));
                     }
-                } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) {
-                    found.push((path, game.clone(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len()));
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                {
+                    found.push((
+                        path,
+                        game.clone(),
+                        meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        meta.len(),
+                    ));
                 }
             }
         }
-        let mut old: HashMap<PathBuf, Clip> = self.clips.drain(..).map(|c| (c.path.clone(), c)).collect();
+        let mut old: HashMap<PathBuf, Clip> =
+            self.clips.drain(..).map(|c| (c.path.clone(), c)).collect();
         for (path, game, modified, size) in found {
             let mut clip = match old.remove(&path) {
                 Some(c) if c.size == size && c.modified == modified => c,
-                _ => Clip { path: path.clone(), game: game.clone(), modified, size, duration_us: None, thumb: None, requested: false },
+                _ => Clip {
+                    path: path.clone(),
+                    game: game.clone(),
+                    modified,
+                    size,
+                    duration_us: None,
+                    thumb: None,
+                    requested: false,
+                },
             };
             clip.game = game;
             if !clip.requested {
                 clip.requested = true;
-                let _ = self.jobs.send((path.clone(), cache_key(&path, size, modified)));
+                let _ = self
+                    .jobs
+                    .send((path.clone(), cache_key(&path, size, modified)));
             }
             self.clips.push(clip);
         }
@@ -226,7 +314,11 @@ impl Library {
                     c.duration_us = Some(d.duration_us);
                 }
                 if let Some(img) = d.image {
-                    c.thumb = Some(ctx.load_texture(format!("thumb:{}", d.path.display()), img, egui::TextureOptions::LINEAR));
+                    c.thumb = Some(ctx.load_texture(
+                        format!("thumb:{}", d.path.display()),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
         }
@@ -246,7 +338,10 @@ impl Library {
     }
 
     pub fn favorite_count(&self) -> usize {
-        self.clips.iter().filter(|c| self.is_favorite(&c.path)).count()
+        self.clips
+            .iter()
+            .filter(|c| self.is_favorite(&c.path))
+            .count()
     }
 
     pub fn total_size(&self) -> u64 {
@@ -269,14 +364,21 @@ pub fn duration_text(us: u64) -> String {
 }
 
 pub fn ago_text(t: SystemTime) -> String {
-    let secs = SystemTime::now().duration_since(t).unwrap_or(Duration::ZERO).as_secs();
+    let secs = SystemTime::now()
+        .duration_since(t)
+        .unwrap_or(Duration::ZERO)
+        .as_secs();
     match secs {
         0..=59 => "hace unos segundos".into(),
         60..=3599 => format!("hace {} min", secs / 60),
         3600..=86_399 => format!("hace {} h", secs / 3600),
         86_400..=2_591_999 => {
             let d = secs / 86_400;
-            if d == 1 { "ayer".into() } else { format!("hace {d} días") }
+            if d == 1 {
+                "ayer".into()
+            } else {
+                format!("hace {d} días")
+            }
         }
         _ => format!("hace {} meses", secs / 2_592_000),
     }
@@ -284,23 +386,53 @@ pub fn ago_text(t: SystemTime) -> String {
 
 /// Fecha y hora local aproximada (UTC más el desfase de Windows) para el panel de detalles.
 pub fn date_text(t: SystemTime) -> String {
-    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    let ticks = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) + 116_444_736_000_000_000;
-    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = t
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() / 100)
+        + 116_444_736_000_000_000;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
-        if FileTimeToSystemTime(&ft, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+        if FileTimeToSystemTime(&ft, &mut utc).is_err()
+            || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err()
+        {
             return String::new();
         }
     }
-    const MONTHS: [&str; 12] = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
-    format!("{} de {} de {} · {:02}:{:02}", local.wDay, MONTHS[(local.wMonth as usize).clamp(1, 12) - 1], local.wYear, local.wHour, local.wMinute)
+    const MONTHS: [&str; 12] = [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ];
+    format!(
+        "{} de {} de {} · {:02}:{:02}",
+        local.wDay,
+        MONTHS[(local.wMonth as usize).clamp(1, 12) - 1],
+        local.wYear,
+        local.wHour,
+        local.wMinute
+    )
 }
 
 /// Manda el archivo a la papelera de reciclaje.
 pub fn recycle(path: &Path) -> bool {
-    use windows::Win32::UI::Shell::{SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW};
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
     let mut from: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
     from.extend([0, 0]);
     let mut op = SHFILEOPSTRUCTW {
@@ -330,7 +462,10 @@ mod tests {
         let a = cache_key(Path::new("C:/Clips/a.mp4"), 10, t);
         assert_eq!(a, cache_key(Path::new(r"C:\clips\A.mp4"), 10, t));
         assert_ne!(a, cache_key(Path::new("C:/Clips/a.mp4"), 11, t));
-        assert_ne!(a, cache_key(Path::new("C:/Clips/a.mp4"), 10, t + Duration::from_secs(1)));
+        assert_ne!(
+            a,
+            cache_key(Path::new("C:/Clips/a.mp4"), 10, t + Duration::from_secs(1))
+        );
     }
 
     #[test]

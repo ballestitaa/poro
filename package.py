@@ -2,16 +2,14 @@
 import os, struct, sys, zlib
 root = os.path.dirname(os.path.abspath(__file__))
 rel = os.path.join(root, "target", "release")
-runtime = os.path.join(root, "vendor", "runtime")  # DLLs de Vosk y modelo (ver README)
+runtime = os.path.join(root, "vendor", "runtime")  # onnxruntime.dll (ver README)
 exes = ["poro.exe", "poro-settings.exe", "poro-hub.exe"]
-dlls = ["libvosk.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"]
+dlls = ["onnxruntime.dll"]
 items = [(f, os.path.join(rel, f)) for f in exes] + [(f, os.path.join(runtime, f)) for f in dlls]
-model = os.path.join(runtime, "model")
-rel = runtime
-for d, _, names in os.walk(model):
-    for n in names:
-        full = os.path.join(d, n)
-        items.append((os.path.relpath(full, rel).replace("\\", "/"), full))
+# Los tres modelos del detector de voz (openWakeWord) van a `wakeword\` junto al exe.
+for n in sorted(os.listdir(os.path.join(root, "wakeword"))):
+    if n.endswith(".onnx"):
+        items.append(("wakeword/" + n, os.path.join(root, "wakeword", n)))
 out = bytearray()
 for name, full in items:
     raw = open(full, "rb").read()

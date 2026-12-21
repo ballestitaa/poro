@@ -26,10 +26,10 @@ Cada vez que se despliega una versión nueva en la máquina del usuario, se publ
 1. Decide el número de versión (`MAYOR.MENOR.PARCHE`): parche para arreglos, menor para funciones nuevas.
 2. Clippy y tests en verde; `HANDOFF.md` y `README.md` al día con lo que cambia.
 3. Ejecuta `.\release.ps1 -Version X.Y.Z -Notes "<qué cambia, en español, con lo no verificado>"`. El script sube la versión del workspace (`Cargo.toml`), compila, empaqueta (`package.py`), genera `dist\Poro-Setup-X.Y.Z.exe`, hace commit y etiqueta `vX.Y.Z`, empuja y crea la release de GitHub con el instalador adjunto.
-4. Despliega en la máquina del usuario: su Poro instalado vive en `%LOCALAPPDATA%\Programs\Poro` (renombra a `.old` los `.exe` en marcha de esa carpeta, copia los `poro*.exe` nuevos de `target\release` y, si cambió, `libvosk.dll`/`model\`); no ejecutes el instalador sobre su Poro abierto sin avisarle, porque lo cierra. Pídele que reinicie Poro desde el menú de la bandeja.
+4. Despliega en la máquina del usuario: su Poro instalado vive en `%LOCALAPPDATA%\Programs\Poro` (renombra a `.old` los `.exe` en marcha de esa carpeta, copia los `poro*.exe` nuevos de `target\release` y, si cambió, `onnxruntime.dll`/`wakeword\`); no ejecutes el instalador sobre su Poro abierto sin avisarle, porque lo cierra. Pídele que reinicie Poro desde el menú de la bandeja.
 5. Comprueba con `gh release view vX.Y.Z` que el instalador está adjunto, y dile al usuario el enlace.
 
-Repositorio: el público `poro` de la cuenta de GitHub con la que está iniciada la sesión de `gh`. `vendor/runtime` (DLL de Vosk y modelo) vive solo en la máquina del usuario; sin él no se puede empaquetar.
+Repositorio: el público `poro` de la cuenta de GitHub con la que está iniciada la sesión de `gh`. `vendor/runtime` (`onnxruntime.dll`) vive solo en la máquina del usuario; sin él no se puede empaquetar. Los modelos del detector de voz están en `wakeword/` y sí van al repositorio.
 
 ## Instalador (`crates/poro-setup`)
 

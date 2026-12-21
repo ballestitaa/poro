@@ -129,18 +129,16 @@ impl Default for VideoEncoderConfig {
 
 /// Disparo por voz. Usa la primera pista de micrófono ya capturada.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct VoiceConfig {
+    /// Guardar un clip al decir «poro clipea eso». (Las claves antiguas `phrase` y
+    /// `cooldown_seconds` de configuraciones anteriores se ignoran.)
     pub enabled: bool,
-    /// Frase en inglés (el reconocedor de Windows instalado es en-US).
-    pub phrase: String,
-    /// Segundos mínimos entre dos disparos.
-    pub cooldown_seconds: u32,
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
-        Self { enabled: true, phrase: "graba eso".into(), cooldown_seconds: 10 }
+        Self { enabled: true }
     }
 }
 
@@ -356,13 +354,6 @@ impl Config {
         if self.output_dir.as_os_str().is_empty() {
             return fail("output_dir no puede estar vacío");
         }
-        let words = self.voice.phrase.split_whitespace().count();
-        if !(1..=6).contains(&words) || !self.voice.phrase.chars().all(|c| c.is_alphabetic() || c == ' ') {
-            return fail("voice.phrase: 1 a 6 palabras en español, solo letras");
-        }
-        if self.voice.cooldown_seconds > 3600 {
-            return fail("voice.cooldown_seconds debe ser <= 3600");
-        }
         self.validate_tracks()
     }
 
@@ -476,8 +467,6 @@ mod tests {
             Config { clip_seconds: ok.buffer_seconds + 1, ..ok.clone() },
             Config { hotkey: "nope".into(), ..ok.clone() },
             Config { output_dir: "".into(), ..ok.clone() },
-            Config { voice: VoiceConfig { phrase: "  ".into(), ..ok.voice.clone() }, ..ok.clone() },
-            Config { voice: VoiceConfig { phrase: "clip; that".into(), ..ok.voice.clone() }, ..ok.clone() },
         ] {
             assert!(bad.validate().is_err());
         }

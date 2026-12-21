@@ -42,9 +42,7 @@ brightness = 0.0
 hdr_sdr_white_nits = 200.0
 
 # --- Voz ---------------------------------------------------------------------
-# Usa el audio de la primera pista de micrófono (no abre otro stream). Reconoce español
-# sin conexión; funciona mejor con una frase corta y poco común. Necesita una pista de micrófono.
+# Di «poro clipea eso» para guardar un clip. Usa el audio de la primera pista de micrófono
+# (no abre otro stream) y se detecta sin conexión. Necesita una pista de micrófono.
 [voice]
 enabled = true
-phrase = "graba eso"
-cooldown_seconds = 10

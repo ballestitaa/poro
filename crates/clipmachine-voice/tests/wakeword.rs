@@ -1,0 +1,94 @@
+//! Pruebas con los modelos reales. Necesitan `vendor/runtime/onnxruntime.dll` (solo está en la
+//! máquina de desarrollo); sin ella se saltan.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use clipmachine_voice::{Detector, Paths, Trigger};
+
+fn paths() -> Option<Paths> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let p = Paths { runtime_dll: root.join("vendor/runtime/onnxruntime.dll"), model_dir: root.join("wakeword") };
+    p.runtime_dll.exists().then_some(p)
+}
+
+/// PCM i16 de un WAV mono de 16 kHz con cabecera de 44 bytes (los que graba el entrenador).
+fn read_wav(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).unwrap();
+    bytes[44..].as_chunks::<2>().0.iter().map(|b| f32::from(i16::from_le_bytes(*b))).collect()
+}
+
+/// ¿Dispara el detector con este audio (seguido de un poco de silencio)?
+fn fires(detector: &mut Detector, samples: &[f32]) -> bool {
+    detector.reset();
+    let mut trigger = Trigger::default();
+    let mut audio = samples.to_vec();
+    audio.extend(std::iter::repeat_n(0.0, 1280 * 12));
+    let mut fired = false;
+    for block in audio.as_chunks::<1280>().0 {
+        let prob = detector.feed(block).unwrap();
+        fired |= trigger.update(prob, Instant::now());
+    }
+    fired
+}
+
+#[test]
+fn models_load_and_silence_does_not_fire() {
+    let Some(p) = paths() else { return };
+    let mut d = Detector::new(&p).expect("modelos cargan");
+    assert!(!fires(&mut d, &vec![0.0; 16_000 * 3]));
+}
+
+/// `CLIPMACHINE_WAKE_POSITIVES` = carpeta con WAV positivos; `CLIPMACHINE_WAKE_NEGATIVES` = negativos.
+#[test]
+#[ignore]
+fn real_recordings() {
+    let (Some(p), Ok(pos), Ok(neg)) = (paths(), std::env::var("CLIPMACHINE_WAKE_POSITIVES"), std::env::var("CLIPMACHINE_WAKE_NEGATIVES")) else {
+        return;
+    };
+    let wavs = |dir: &str| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+        v.sort();
+        v.truncate(60);
+        v
+    };
+    let mut d = Detector::new(&p).unwrap();
+    let positives = wavs(&pos);
+    let hit = positives.iter().filter(|w| fires(&mut d, &read_wav(w))).count();
+    let negatives = wavs(&neg);
+    let false_hits = negatives.iter().filter(|w| fires(&mut d, &read_wav(w))).count();
+    println!("positivos: {hit}/{}  falsos positivos: {false_hits}/{}", positives.len(), negatives.len());
+    // Referencia: `test_mic.py` con las mismas grabaciones acierta 18 de 25.
+    assert!(hit * 10 >= positives.len() * 7, "se esperaba >= 70% de aciertos");
+    assert!(false_hits * 10 <= negatives.len(), "demasiados falsos positivos");
+}
+
+/// El hilo completo: PCM de 48 kHz estéreo entra por la cola del micro y se llama al callback.
+#[test]
+#[ignore]
+fn spawned_thread_fires_on_a_real_recording() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    let (Some(p), Ok(pos)) = (paths(), std::env::var("CLIPMACHINE_WAKE_POSITIVES")) else { return };
+    let wav = std::fs::read_dir(pos).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "wav")).min().unwrap();
+    // 16 kHz mono -> 48 kHz estéreo (cada muestra x3 muestras x2 canales) + 1 s de silencio.
+    let mut pcm: Vec<i16> = read_wav(&wav).iter().flat_map(|&s| [s as i16; 6]).collect();
+    pcm.extend(std::iter::repeat_n(0, 48_000 * 2));
+    let (mut tx, rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
+    let fired = Arc::new(AtomicU32::new(0));
+    let counter = fired.clone();
+    let _handle = clipmachine_voice::spawn(p, rx, Arc::new(move || {
+        counter.fetch_add(1, SeqCst);
+    }));
+    for block in pcm.chunks(4800) {
+        while tx.slots() < block.len() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for &s in block {
+            let _ = tx.push(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(fired.load(SeqCst), 1, "debe disparar una sola vez");
+}

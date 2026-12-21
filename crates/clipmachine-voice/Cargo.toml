@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-libloading.workspace = true
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }
 rtrb.workspace = true
 tracing.workspace = true
 

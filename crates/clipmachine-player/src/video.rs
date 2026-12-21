@@ -78,24 +78,54 @@ struct Reader {
 fn open(path: &Path) -> Result<Reader, String> {
     let e = |what: &str, err: windows::core::Error| format!("{what}: {err}");
     unsafe {
-        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 2).map_err(|x| e("atributos", x))?;
         let attrs = attrs.ok_or("sin atributos")?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).map_err(|x| e("procesado", x))?;
-        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(|x| e("hardware", x))?;
-        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs).map_err(|x| e("abrir", x))?;
-        reader.SetStreamSelection(ALL_STREAMS, false).map_err(|x| e("selección", x))?;
-        reader.SetStreamSelection(FIRST_VIDEO, true).map_err(|x| e("selección vídeo", x))?;
+        attrs
+            .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+            .map_err(|x| e("procesado", x))?;
+        attrs
+            .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+            .map_err(|x| e("hardware", x))?;
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), &attrs)
+            .map_err(|x| e("abrir", x))?;
+        reader
+            .SetStreamSelection(ALL_STREAMS, false)
+            .map_err(|x| e("selección", x))?;
+        reader
+            .SetStreamSelection(FIRST_VIDEO, true)
+            .map_err(|x| e("selección vídeo", x))?;
         let mt = MFCreateMediaType().map_err(|x| e("tipo", x))?;
-        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|x| e("tipo", x))?;
-        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|x| e("tipo", x))?;
-        reader.SetCurrentMediaType(FIRST_VIDEO, None, &mt).map_err(|x| e("formato NV12", x))?;
-        let cur = reader.GetCurrentMediaType(FIRST_VIDEO).map_err(|x| e("formato actual", x))?;
-        let size = cur.GetUINT64(&MF_MT_FRAME_SIZE).map_err(|x| e("tamaño", x))?;
+        mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+            .map_err(|x| e("tipo", x))?;
+        mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+            .map_err(|x| e("tipo", x))?;
+        reader
+            .SetCurrentMediaType(FIRST_VIDEO, None, &mt)
+            .map_err(|x| e("formato NV12", x))?;
+        let cur = reader
+            .GetCurrentMediaType(FIRST_VIDEO)
+            .map_err(|x| e("formato actual", x))?;
+        let size = cur
+            .GetUINT64(&MF_MT_FRAME_SIZE)
+            .map_err(|x| e("tamaño", x))?;
         let (width, height) = ((size >> 32) as usize, (size & 0xffff_ffff) as usize);
-        let stride = cur.GetUINT32(&MF_MT_DEFAULT_STRIDE).map_or(width as i32, |s| s as i32).abs().max(width as i32);
-        Ok(Reader { reader, width, height, stride })
+        let stride = cur
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map_or(width as i32, |s| s as i32)
+            .abs()
+            .max(width as i32);
+        Ok(Reader {
+            reader,
+            width,
+            height,
+            stride,
+        })
     }
 }
 
@@ -114,7 +144,9 @@ impl Reader {
     fn seek(&self, us: u64) -> Result<(), String> {
         unsafe {
             let pos = PROPVARIANT::from((us * 10) as i64);
-            self.reader.SetCurrentPosition(&GUID::zeroed(), &pos).map_err(|e| e.to_string())
+            self.reader
+                .SetCurrentPosition(&GUID::zeroed(), &pos)
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -124,7 +156,14 @@ impl Reader {
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample: Option<IMFSample> = None;
             self.reader
-                .ReadSample(FIRST_VIDEO, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
+                .ReadSample(
+                    FIRST_VIDEO,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample),
+                )
                 .map_err(|e| e.to_string())?;
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
@@ -135,9 +174,12 @@ impl Reader {
 
     fn convert(&self, sample: &IMFSample, max_width: usize) -> Result<Frame, String> {
         unsafe {
-            let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
+            let buf = sample
+                .ConvertToContiguousBuffer()
+                .map_err(|e| e.to_string())?;
             let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
-            buf.Lock(&mut ptr, None, Some(&mut len)).map_err(|e| e.to_string())?;
+            buf.Lock(&mut ptr, None, Some(&mut len))
+                .map_err(|e| e.to_string())?;
             // Copia lineal antes de convertir: leer a saltos de memoria mapeada de la GPU es lento.
             let copy = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             let data = copy.as_slice();
@@ -159,8 +201,10 @@ impl Reader {
                             for (r, out_row) in band.chunks_exact_mut(dw * 4).enumerate() {
                                 let sy = (part * rows_per + r) * step;
                                 let yrow = &data[sy * stride..sy * stride + w];
-                                let uvrow = &data[base + (sy / 2) * stride..base + (sy / 2) * stride + w];
-                                for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let uvrow =
+                                    &data[base + (sy / 2) * stride..base + (sy / 2) * stride + w];
+                                for (x, px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate()
+                                {
                                     let sx = x * step;
                                     let c = 298 * (i32::from(yrow[sx]) - 16);
                                     let u = i32::from(uvrow[sx & !1]) - 128;
@@ -175,7 +219,11 @@ impl Reader {
                 });
             }
             let _ = buf.Unlock();
-            Ok(Frame { width: dw, height: dh, rgba })
+            Ok(Frame {
+                width: dw,
+                height: dh,
+                rgba,
+            })
         }
     }
 }
@@ -183,7 +231,9 @@ impl Reader {
 /// Inicializa COM y Media Foundation en el hilo que vaya a llamar a `thumbnail`.
 pub fn init_thread() -> Result<(), String> {
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())
     }
 }
@@ -214,7 +264,9 @@ fn run(
     repaint: &dyn Fn(),
 ) -> Result<(), String> {
     unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
+        CoInitializeEx(None, COINIT_MULTITHREADED)
+            .ok()
+            .map_err(|e| e.to_string())?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())?;
     }
     let reader = open(path)?;
@@ -224,7 +276,11 @@ fn run(
     loop {
         let mut seek_to: Option<u64> = None;
         loop {
-            let cmd = if playing || need_frame || seek_to.is_some() { rx.try_recv().ok() } else { rx.recv_timeout(Duration::from_millis(50)).ok() };
+            let cmd = if playing || need_frame || seek_to.is_some() {
+                rx.try_recv().ok()
+            } else {
+                rx.recv_timeout(Duration::from_millis(50)).ok()
+            };
             match cmd {
                 Some(Cmd::Quit) => return Ok(()),
                 Some(Cmd::Seek(t)) => seek_to = Some(t),
@@ -303,7 +359,9 @@ mod tests {
         let mut n = 0;
         let mut last = 0;
         while n < 180 {
-            let Some((ts, s)) = r.next().unwrap() else { break };
+            let Some((ts, s)) = r.next().unwrap() else {
+                break;
+            };
             let f = r.convert(&s, MAX_WIDTH).unwrap();
             assert!(f.rgba.iter().step_by(4).any(|&v| v > 0), "fotograma negro");
             last = ts;
@@ -325,12 +383,23 @@ mod tests {
                 let _ = b.Unlock();
             }
         }
-        println!("decodificar+bloquear 120: {:.2}s", t3.elapsed().as_secs_f32());
+        println!(
+            "decodificar+bloquear 120: {:.2}s",
+            t3.elapsed().as_secs_f32()
+        );
         println!("solo decodificar 180: {:.2}s", t2.elapsed().as_secs_f32());
-        println!("{n} fotogramas en {:.2}s (último ts {:.2}s)", t.elapsed().as_secs_f32(), last as f32 / 1e6);
+        println!(
+            "{n} fotogramas en {:.2}s (último ts {:.2}s)",
+            t.elapsed().as_secs_f32(),
+            last as f32 / 1e6
+        );
         let t = std::time::Instant::now();
         r.seek(15_000_000).unwrap();
         let (ts, _) = r.next().unwrap().unwrap();
-        println!("salto a 15 s: primer ts {:.2}s en {:.2}s", ts as f32 / 1e6, t.elapsed().as_secs_f32());
+        println!(
+            "salto a 15 s: primer ts {:.2}s en {:.2}s",
+            ts as f32 / 1e6,
+            t.elapsed().as_secs_f32()
+        );
     }
 }

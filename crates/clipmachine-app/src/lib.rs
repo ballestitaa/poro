@@ -133,8 +133,7 @@ impl Recorder {
             if let Some(on_voice) = on_voice.as_ref().filter(|_| config.voice.enabled && voice.is_none()) {
                 if track.kind == TrackKind::Microphone {
                     let (tap_tx, tap_rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
-                    let cooldown = std::time::Duration::from_secs(config.voice.cooldown_seconds.into());
-                    voice = Some(clipmachine_voice::spawn(config.voice.phrase.clone(), cooldown, tap_rx, on_voice.clone()));
+                    voice = Some(clipmachine_voice::spawn(clipmachine_voice::Paths::beside_exe(), tap_rx, on_voice.clone()));
                     tap = Some(tap_tx);
                 }
             }

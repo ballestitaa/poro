@@ -14,7 +14,7 @@ $ErrorActionPreference = 'Continue'
 function Check($what) { if ($LASTEXITCODE) { throw "$what falló" } }
 Set-Location $PSScriptRoot
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Versión no válida: $Version (usa 1.2.3)" }
-if (-not (Test-Path vendor\runtime\libvosk.dll)) { throw "Falta vendor\runtime (DLLs de Vosk y modelo): mira el README" }
+if (-not (Test-Path vendor\runtime\onnxruntime.dll)) { throw "Falta vendor\runtime\onnxruntime.dll: mira el README" }
 
 # 1. Versión del workspace (única línea `version = "..."` de [workspace.package]).
 $toml = Get-Content Cargo.toml -Raw

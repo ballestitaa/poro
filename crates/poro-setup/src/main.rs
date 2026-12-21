@@ -194,6 +194,11 @@ fn install(opts: &Options, progress: &AtomicUsize) -> Result<(), String> {
     }
     // El hub sustituye al antiguo editor independiente.
     let _ = std::fs::remove_file(opts.dir.join("poro-player.exe"));
+    // Vosk y su modelo español (más de 100 MB) ya no se usan: el detector de voz es openWakeWord.
+    for stale in ["libvosk.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"] {
+        let _ = std::fs::remove_file(opts.dir.join(stale));
+    }
+    let _ = std::fs::remove_dir_all(opts.dir.join("model"));
     if opts.files_only {
         return Ok(());
     }

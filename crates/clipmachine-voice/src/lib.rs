@@ -1,20 +1,45 @@
-//! Trigger de voz: reutiliza el PCM del micro que ya captura la pista de audio y
-//! busca una frase en español con Vosk (offline). Hilo de baja prioridad.
+//! Trigger de voz: detecta «poro clipea eso» con el modelo openWakeWord entrenado para Poro.
+//! Reutiliza el PCM del micro que ya captura la pista de audio y encadena tres modelos ONNX
+//! (espectrograma mel -> embedding -> clasificador) con ONNX Runtime, cargado desde
+//! `onnxruntime.dll`. Los parámetros son los validados en `wakeword_trainer/test_mic.py`.
 
-mod gate;
-mod vosk;
-
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ort::session::Session;
+use ort::value::Tensor;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-
-pub use gate::Gate;
 
 /// Capacidad de la cola de PCM del micro (estéreo i16, 48 kHz): ~2 s.
 pub const TAP_SAMPLES: usize = 48_000 * 2 * 2;
+
+const CHUNK: usize = 1280; // 80 ms a 16 kHz
+const MEL_OVERLAP: usize = 480; // 3 frames de contexto para obtener 8 frames mel por bloque
+const MEL_BANDS: usize = 32;
+const MEL_WINDOW: usize = 76;
+const EMB_FRAMES: usize = 16;
+const EMB_DIM: usize = 96;
+const THRESHOLD: f32 = 0.65;
+const CONSECUTIVE_FRAMES: u32 = 3;
+const COOLDOWN: Duration = Duration::from_secs(4);
+
+/// Dónde están `onnxruntime.dll` y los tres modelos.
+#[derive(Clone)]
+pub struct Paths {
+    pub runtime_dll: PathBuf,
+    pub model_dir: PathBuf,
+}
+
+impl Paths {
+    /// Instalación normal: `onnxruntime.dll` junto al ejecutable y modelos en `wakeword\`.
+    pub fn beside_exe() -> Self {
+        let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        Self { runtime_dll: dir.join("onnxruntime.dll"), model_dir: dir.join("wakeword") }
+    }
+}
 
 pub struct VoiceHandle {
     stop: Arc<AtomicBool>,
@@ -30,83 +55,196 @@ impl Drop for VoiceHandle {
     }
 }
 
-/// Comprueba que `libvosk.dll` y el modelo se pueden cargar.
-pub fn check(phrase: &str) -> Result<(), String> {
-    vosk::Recognizer::new(phrase).map(drop)
+/// Los tres modelos encadenados y los búferes deslizantes entre ellos.
+pub struct Detector {
+    mel: Session,
+    emb: Session,
+    wake: Session,
+    audio: Vec<f32>,
+    mel_buf: Vec<f32>,
+    emb_buf: Vec<f32>,
 }
 
-/// Arranca el hilo. `on_trigger` se llama como mucho una vez por `cooldown`.
-pub fn spawn(
-    phrase: String,
-    cooldown: Duration,
-    tap: rtrb::Consumer<i16>,
-    on_trigger: Arc<dyn Fn() + Send + Sync>,
-) -> VoiceHandle {
+fn load(dir: &Path, name: &str) -> Result<Session, String> {
+    let path = dir.join(name);
+    Session::builder()
+        .and_then(|b| b.with_intra_threads(1))
+        .and_then(|b| b.commit_from_file(&path))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Ejecuta un modelo con una entrada f32 y devuelve su primera salida aplanada.
+fn run(session: &mut Session, shape: [usize; 4], data: &[f32]) -> Result<Vec<f32>, String> {
+    let rank = if shape[3] == 0 { if shape[2] == 0 { 2 } else { 3 } } else { 4 };
+    let dims: Vec<usize> = shape[..rank].to_vec();
+    let input = Tensor::from_array((dims, data.to_vec())).map_err(|e| e.to_string())?;
+    let name = session.inputs[0].name.clone();
+    let outputs = session.run(ort::inputs![name => input]).map_err(|e| e.to_string())?;
+    let (_, out) = outputs[0].try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
+    Ok(out.to_vec())
+}
+
+impl Detector {
+    pub fn new(paths: &Paths) -> Result<Self, String> {
+        if !paths.runtime_dll.exists() {
+            return Err(format!("falta {}", paths.runtime_dll.display()));
+        }
+        let _ = ort::init_from(paths.runtime_dll.to_string_lossy().into_owned()).commit();
+        Ok(Self {
+            mel: load(&paths.model_dir, "melspectrogram.onnx")?,
+            emb: load(&paths.model_dir, "embedding_model.onnx")?,
+            wake: load(&paths.model_dir, "poro_clipea_eso.onnx")?,
+            audio: vec![0.0; CHUNK + MEL_OVERLAP],
+            mel_buf: vec![0.0; MEL_WINDOW * MEL_BANDS],
+            emb_buf: vec![0.0; EMB_FRAMES * EMB_DIM],
+        })
+    }
+
+    /// Vuelve al estado inicial (búferes a cero), como al arrancar.
+    pub fn reset(&mut self) {
+        for b in [&mut self.audio, &mut self.mel_buf, &mut self.emb_buf] {
+            b.fill(0.0);
+        }
+    }
+
+    /// Procesa 80 ms de PCM mono a 16 kHz (valores de i16 sin normalizar) y devuelve la
+    /// probabilidad de la frase.
+    pub fn feed(&mut self, chunk: &[f32]) -> Result<f32, String> {
+        debug_assert_eq!(chunk.len(), CHUNK);
+        // 1) Espectrograma mel: 1760 muestras -> 8 frames de 32 bandas.
+        self.audio.copy_within(CHUNK.., 0);
+        self.audio[MEL_OVERLAP..].copy_from_slice(chunk);
+        let mel = run(&mut self.mel, [1, self.audio.len(), 0, 0], &self.audio)?;
+        self.mel_buf.copy_within(mel.len().., 0);
+        let keep = self.mel_buf.len() - mel.len();
+        for (dst, src) in self.mel_buf[keep..].iter_mut().zip(&mel) {
+            *dst = src / 10.0 + 2.0;
+        }
+        // 2) Embedding: ventana de 76x32 -> vector de 96.
+        let emb = run(&mut self.emb, [1, MEL_WINDOW, MEL_BANDS, 1], &self.mel_buf)?;
+        self.emb_buf.copy_within(EMB_DIM.., 0);
+        let keep = self.emb_buf.len() - EMB_DIM;
+        self.emb_buf[keep..].copy_from_slice(&emb[..EMB_DIM]);
+        // 3) Clasificador: 16 embeddings -> probabilidad.
+        let out = run(&mut self.wake, [1, EMB_FRAMES, EMB_DIM, 0], &self.emb_buf)?;
+        Ok(out[0])
+    }
+}
+
+/// Umbral, frames seguidos y espera entre disparos (la misma lógica que `test_mic.py`).
+#[derive(Default)]
+pub struct Trigger {
+    hits: u32,
+    last: Option<Instant>,
+}
+
+impl Trigger {
+    /// `true` cuando hay que guardar un clip.
+    pub fn update(&mut self, prob: f32, now: Instant) -> bool {
+        let in_cooldown = self.last.is_some_and(|t| now.duration_since(t) < COOLDOWN);
+        if prob >= THRESHOLD && !in_cooldown {
+            self.hits += 1;
+        } else {
+            self.hits = 0;
+        }
+        if self.hits >= CONSECUTIVE_FRAMES {
+            self.last = Some(now);
+            self.hits = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// Comprueba que `onnxruntime.dll` y los tres modelos se pueden cargar.
+pub fn check(paths: &Paths) -> Result<(), String> {
+    Detector::new(paths).map(drop)
+}
+
+/// Arranca el hilo. `on_trigger` guarda el clip.
+pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: Arc<dyn Fn() + Send + Sync>) -> VoiceHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let join = thread::Builder::new()
         .name("voice-trigger".into())
-        .spawn(move || run(&phrase, cooldown, tap, on_trigger, &flag))
+        .spawn(move || listen(&paths, tap, &on_trigger, &flag))
         .expect("spawn");
     VoiceHandle { stop, join: Some(join) }
 }
 
-fn run(
-    phrase: &str,
-    cooldown: Duration,
-    mut tap: rtrb::Consumer<i16>,
-    on_trigger: Arc<dyn Fn() + Send + Sync>,
-    stop: &AtomicBool,
-) {
+fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &Arc<dyn Fn() + Send + Sync>, stop: &AtomicBool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-    let mut recognizer = match vosk::Recognizer::new(phrase) {
-        Ok(r) => r,
+    let mut detector = match Detector::new(paths) {
+        Ok(d) => d,
         Err(e) => {
             tracing::warn!("voz: {e}; el trigger de voz queda desactivado");
             return;
         }
     };
-    tracing::info!("voz: escuchando '{phrase}'");
-    let mut gate = Gate::new();
-    let mut blocks = Vec::new();
-    // Instante del último clip disparado por voz. Una frase que no llega a disparar (el
-    // reconocimiento falló o se descartó) no cuenta: se puede repetir sin esperar.
-    let mut last: Option<Instant> = None;
-    let mut scratch = Vec::new();
-    let mut was_open = false;
+    tracing::info!("voz: escuchando «poro clipea eso»");
+    let mut trigger = Trigger::default();
+    let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
+    let (mut acc, mut acc_n) = (0i32, 0u8);
     while !stop.load(Relaxed) {
         let n = tap.slots();
         if n == 0 {
             thread::sleep(Duration::from_millis(25));
             continue;
         }
-        scratch.clear();
-        if let Ok(chunk) = tap.read_chunk(n) {
-            let (a, b) = chunk.as_slices();
-            scratch.extend_from_slice(a);
-            scratch.extend_from_slice(b);
-            chunk.commit_all();
-        }
-        blocks.clear();
-        gate.push(&scratch, &mut blocks);
-        if gate.is_open() != was_open {
-            was_open = gate.is_open();
-            if was_open {
-                tracing::info!("voz: sonido detectado en el micro");
+        let Ok(chunk) = tap.read_chunk(n) else { continue };
+        let (a, b) = chunk.as_slices();
+        // Estéreo a 48 kHz -> mono a 16 kHz (media de 3 muestras de cada canal).
+        for frame in a.iter().chain(b).copied().collect::<Vec<_>>().as_chunks::<2>().0 {
+            acc += i32::from(frame[0]) + i32::from(frame[1]);
+            acc_n += 1;
+            if acc_n == 3 {
+                pending.push((acc / 6) as f32);
+                acc = 0;
+                acc_n = 0;
             }
         }
-        for block in blocks.drain(..) {
-            if recognizer.feed(&block) {
-                if last.is_none_or(|t| t.elapsed() >= cooldown) {
-                    last = Some(Instant::now());
-                    tracing::info!("voz: '{phrase}' detectado");
-                    on_trigger();
-                } else {
-                    tracing::info!("voz: '{phrase}' dentro del tiempo de espera, no hace nada");
+        chunk.commit_all();
+        while pending.len() >= CHUNK {
+            let block: Vec<f32> = pending.drain(..CHUNK).collect();
+            match detector.feed(&block) {
+                Ok(prob) => {
+                    if trigger.update(prob, Instant::now()) {
+                        tracing::info!("voz: «poro clipea eso» detectado ({prob:.2})");
+                        on_trigger();
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("voz: {e}; el trigger de voz queda desactivado");
+                    return;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trigger_needs_consecutive_frames_and_respects_cooldown() {
+        let mut t = Trigger::default();
+        let t0 = Instant::now();
+        assert!(!t.update(0.9, t0));
+        assert!(!t.update(0.9, t0));
+        assert!(!t.update(0.2, t0), "un frame bajo reinicia la cuenta");
+        assert!(!t.update(0.9, t0));
+        assert!(!t.update(0.9, t0));
+        assert!(t.update(0.9, t0));
+        // Dentro de los 4 s no cuenta nada.
+        for _ in 0..10 {
+            assert!(!t.update(0.99, t0 + Duration::from_secs(2)));
+        }
+        let later = t0 + Duration::from_secs(5);
+        assert!(!t.update(0.9, later));
+        assert!(!t.update(0.9, later));
+        assert!(t.update(0.9, later));
     }
 }
