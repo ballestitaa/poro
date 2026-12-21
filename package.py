@@ -3,7 +3,7 @@ import os, struct, sys, zlib
 root = os.path.dirname(os.path.abspath(__file__))
 rel = os.path.join(root, "target", "release")
 runtime = os.path.join(root, "vendor", "runtime")  # DLLs de Vosk y modelo (ver README)
-exes = ["poro.exe", "poro-settings.exe", "poro-player.exe"]
+exes = ["poro.exe", "poro-settings.exe", "poro-hub.exe"]
 dlls = ["libvosk.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"]
 items = [(f, os.path.join(rel, f)) for f in exes] + [(f, os.path.join(runtime, f)) for f in dlls]
 model = os.path.join(runtime, "model")

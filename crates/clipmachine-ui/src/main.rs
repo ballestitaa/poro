@@ -147,9 +147,9 @@ fn device_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, current: &mut Opti
     });
 }
 
-/// Abre el editor de clips (otro proceso, junto a este ejecutable).
-fn open_editor() {
-    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-player.exe"))) {
+/// Abre el hub con la biblioteca de clips (otro proceso, junto a este ejecutable).
+fn open_hub() {
+    if let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-hub.exe"))) {
         let _ = std::process::Command::new(exe).spawn();
     }
 }
@@ -217,8 +217,8 @@ impl eframe::App for App {
                     ui.label(RichText::new("Poro").size(24.0).strong().color(Color32::WHITE));
                     ui.label(RichText::new("Ajustes").size(24.0).color(MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(egui::Button::new("Editor de clips").corner_radius(8.0).min_size(egui::vec2(130.0, 30.0))).clicked() {
-                            open_editor();
+                        if ui.add(egui::Button::new("Biblioteca de clips").corner_radius(8.0).min_size(egui::vec2(130.0, 30.0))).clicked() {
+                            open_hub();
                         }
                     });
                 });
@@ -269,7 +269,7 @@ impl eframe::App for App {
                 });
 
                 card(ui, "Avisos", "Qué pasa cuando se guarda un clip", |ui| {
-                    toggle(ui, &mut self.cfg.popup, "Mostrar tarjeta «Clip guardado» (clic para abrir el editor)");
+                    toggle(ui, &mut self.cfg.popup, "Mostrar tarjeta «Clip guardado» (clic para abrir el clip)");
                     ui.add_space(4.0);
                     toggle(ui, &mut self.cfg.sound, "Reproducir un sonido");
                 });

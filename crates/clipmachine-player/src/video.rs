@@ -100,6 +100,17 @@ fn open(path: &Path) -> Result<Reader, String> {
 }
 
 impl Reader {
+    /// Duración del archivo en µs (0 si el contenedor no la indica).
+    fn duration_us(&self) -> u64 {
+        unsafe {
+            self.reader
+                .GetPresentationAttribute(0xFFFF_FFFF, &MF_PD_DURATION)
+                .ok()
+                .and_then(|pv| u64::try_from(&pv).ok())
+                .map_or(0, |d| d / 10)
+        }
+    }
+
     fn seek(&self, us: u64) -> Result<(), String> {
         unsafe {
             let pos = PROPVARIANT::from((us * 10) as i64);
@@ -122,7 +133,7 @@ impl Reader {
         }
     }
 
-    fn convert(&self, sample: &IMFSample) -> Result<Frame, String> {
+    fn convert(&self, sample: &IMFSample, max_width: usize) -> Result<Frame, String> {
         unsafe {
             let buf = sample.ConvertToContiguousBuffer().map_err(|e| e.to_string())?;
             let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
@@ -130,7 +141,7 @@ impl Reader {
             // Copia lineal antes de convertir: leer a saltos de memoria mapeada de la GPU es lento.
             let copy = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             let data = copy.as_slice();
-            let step = self.width.div_ceil(MAX_WIDTH).max(1);
+            let step = self.width.div_ceil(max_width).max(1);
             let (dw, dh) = (self.width / step, self.height / step);
             let stride = self.stride as usize;
             // NV12: plano Y seguido del plano UV intercalado (mitad de filas). El decodificador
@@ -167,6 +178,32 @@ impl Reader {
             Ok(Frame { width: dw, height: dh, rgba })
         }
     }
+}
+
+/// Inicializa COM y Media Foundation en el hilo que vaya a llamar a `thumbnail`.
+pub fn init_thread() -> Result<(), String> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| e.to_string())?;
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.to_string())
+    }
+}
+
+/// Miniatura de un clip (un fotograma a un tercio de la duración) y su duración en µs.
+pub fn thumbnail(path: &Path, max_width: usize) -> Result<(Frame, u64), String> {
+    let r = open(path)?;
+    let duration = r.duration_us();
+    let target = duration / 3;
+    if target > 0 {
+        r.seek(target)?;
+    }
+    for _ in 0..240 {
+        let Some((ts, sample)) = r.next()? else { break };
+        if ts + 25_000 < target {
+            continue;
+        }
+        return Ok((r.convert(&sample, max_width)?, duration));
+    }
+    Err("sin fotogramas".into())
 }
 
 fn run(
@@ -238,7 +275,7 @@ fn run(
                 continue; // muy tarde: se salta
             }
         }
-        let frame = reader.convert(&sample)?;
+        let frame = reader.convert(&sample, MAX_WIDTH)?;
         if let Ok(mut slot) = out.lock() {
             *slot = Some(frame);
         }
@@ -267,7 +304,7 @@ mod tests {
         let mut last = 0;
         while n < 180 {
             let Some((ts, s)) = r.next().unwrap() else { break };
-            let f = r.convert(&s).unwrap();
+            let f = r.convert(&s, MAX_WIDTH).unwrap();
             assert!(f.rgba.iter().step_by(4).any(|&v| v > 0), "fotograma negro");
             last = ts;
             n += 1;

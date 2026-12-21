@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMA
 const PAYLOAD: &[u8] = include_bytes!("../payload.bin");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ACCENT: Color32 = Color32::from_rgb(255, 99, 71);
-const PROCESSES: [&str; 3] = ["poro.exe", "poro-settings.exe", "poro-player.exe"];
+const PROCESSES: [&str; 4] = ["poro.exe", "poro-settings.exe", "poro-hub.exe", "poro-player.exe"];
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Poro";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VERB_KEY: &str = r"Software\Classes\SystemFileAssociations\.mp4\shell\PoroEdit";
@@ -131,11 +131,12 @@ fn version_key(v: &str) -> Vec<u32> {
     shown_version(v).split('.').map(|p| p.parse().unwrap_or(0)).collect()
 }
 
-fn shortcut(lnk: &Path, target: &Path, dir: &Path) -> Result<(), String> {
+fn shortcut(lnk: &Path, target: &Path, args: &str, dir: &Path) -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.to_string())?;
         link.SetPath(&HSTRING::from(target.as_os_str())).map_err(|e| e.to_string())?;
+        link.SetArguments(&HSTRING::from(args)).map_err(|e| e.to_string())?;
         link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str())).map_err(|e| e.to_string())?;
         link.SetDescription(w!("Poro: graba tus mejores momentos")).map_err(|e| e.to_string())?;
         let file: IPersistFile = link.cast().map_err(|e| e.to_string())?;
@@ -191,6 +192,8 @@ fn install(opts: &Options, progress: &AtomicUsize) -> Result<(), String> {
         std::fs::write(&target, raw).map_err(|er| format!("{}: {er}", target.display()))?;
         progress.store((i + 1) * 100 / all.len().max(1), Relaxed);
     }
+    // El hub sustituye al antiguo editor independiente.
+    let _ = std::fs::remove_file(opts.dir.join("poro-player.exe"));
     if opts.files_only {
         return Ok(());
     }
@@ -199,9 +202,12 @@ fn install(opts: &Options, progress: &AtomicUsize) -> Result<(), String> {
     if let Ok(me) = std::env::current_exe() {
         std::fs::copy(me, &uninstaller).map_err(|e| format!("uninstall.exe: {e}"))?;
     }
-    shortcut(&start_menu(), &exe, &opts.dir)?;
+    // Los accesos directos abren el hub (la biblioteca); `--iniciar` arranca también la grabación
+    // si la bandeja no está en marcha.
+    let hub = opts.dir.join("poro-hub.exe");
+    shortcut(&start_menu(), &hub, "--iniciar", &opts.dir)?;
     if opts.desktop_icon {
-        let _ = shortcut(&desktop(), &exe, &opts.dir);
+        let _ = shortcut(&desktop(), &hub, "--iniciar", &opts.dir);
     }
     if opts.autostart {
         reg_str(RUN_KEY, "Poro", &format!("\"{}\"", exe.display()));

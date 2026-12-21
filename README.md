@@ -9,7 +9,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 - **Guardado por atajo** (`F9` por defecto) o **por voz** («graba eso» u otra frase, reconocida sin conexión con Vosk).
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
 - **Aviso estilo Medal** al guardar (tarjeta arriba a la derecha y un sonido), que también sale en tus grabaciones.
-- **Editor de clips** integrado: reproduce el clip, una línea por pista de audio con su volumen, silencio y solo, y exporta una copia con los ajustes sin recodificar el vídeo.
+- **Hub de clips** (`poro-hub.exe`): biblioteca con miniaturas ordenadas por juego, búsqueda, **favoritos** con su propia pestaña, y el reproductor/editor en la misma ventana (una línea por pista de audio con su volumen, silencio y solo; exporta una copia con los ajustes sin recodificar el vídeo; renombrar y eliminar a la papelera). La barra superior muestra si Poro está grabando y los atajos activos.
 - Entrada **«Editar clip»** en el clic derecho de los `.mp4` (en Windows 11, bajo «Mostrar más opciones»).
 - **Ajustes** con interfaz gráfica; todo se guarda en un único `config.toml`.
 
@@ -18,7 +18,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 1. Descarga `Poro-Setup-X.Y.Z.exe` de la [última release](../../releases/latest).
 2. Ejecútalo. No pide permisos de administrador; instala en `%LOCALAPPDATA%\Programs\Poro`.
 3. Windows SmartScreen avisará de «editor desconocido» porque el instalador no está firmado: «Más información» → «Ejecutar de todas formas».
-4. Abre Poro: aparece un icono en la bandeja. En **Ajustes** añade tus pistas de audio y elige la carpeta de clips.
+4. Abre Poro: se abre el hub y aparece un icono en la bandeja (clic izquierdo: hub; clic derecho: menú). En **Ajustes** añade tus pistas de audio y elige la carpeta de clips.
 
 Para **actualizar**, ejecuta el instalador de la versión nueva: detecta la instalación anterior, lo indica claramente («ACTUALIZACIÓN 1.0.0 → 1.2.1») y conserva tu `config.toml`, tus pistas y tus clips (deja una copia en `config.anterior.toml`).
 

@@ -36,10 +36,8 @@ const ID_RELOAD: usize = 5;
 const ID_EXIT: usize = 6;
 const ID_SETTINGS: usize = 7;
 const ID_EDITOR: usize = 8;
-/// La ventana de ajustes (otro proceso) terminó guardando.
+/// `config.toml` cambió en disco (lo guardó la ventana de ajustes, abierta desde aquí o desde el hub).
 const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
-/// Código de salida de `poro-settings` cuando guardó cambios.
-const EXIT_SAVED: i32 = 10;
 
 static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const HOTKEY_ID: i32 = 1;
@@ -76,6 +74,28 @@ fn spawn_memory_trim() {
     });
 }
 
+/// Hilo que vigila `config.toml`: cuando cambia (la ventana de ajustes guardó) avisa a la
+/// bandeja para que recargue. Así da igual quién abrió los ajustes.
+fn spawn_config_watch(hwnd: HWND, path: PathBuf) {
+    let hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut last = stamp(&path);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let now = stamp(&path);
+            if now != last {
+                // Deja que termine de escribirse antes de leerlo.
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                last = stamp(&path);
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    });
+}
+
 /// Hilo que cada 2 s mira si hay un juego en primer plano y guarda su nombre.
 fn spawn_game_watch() -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
     let shared = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -102,7 +122,7 @@ fn spawn_game_watch() -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
 /// sale en "Mostrar más opciones". Se repite al arrancar por si el programa cambió de sitio.
 fn register_shell_verb() {
     use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
-    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-player.exe"))) else {
+    let Some(exe) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-hub.exe"))) else {
         return;
     };
     if !exe.exists() {
@@ -339,15 +359,9 @@ impl App {
             self.notify("No se encontró poro-settings.exe junto a la app", true);
             return;
         };
-        let hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let saved = child.wait().is_ok_and(|s| s.code() == Some(EXIT_SAVED));
+            let _ = child.wait();
             SETTINGS_OPEN.store(false, SeqCst);
-            if saved {
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_SETTINGS_SAVED, WPARAM(0), LPARAM(0));
-                }
-            }
         });
     }
 
@@ -356,7 +370,7 @@ impl App {
         tracing::info!("{text}");
         if self.config.popup {
             let (clip, game) = self.last_clip.clone().map_or((None, String::new()), |(p, g)| (Some(p), g));
-            let subtitle = format!("Últimos {} s · {game} · clic para editar", self.config.clip_seconds);
+            let subtitle = format!("Últimos {} s · {game} · clic para abrir", self.config.clip_seconds);
             popup::show(self.hwnd, "Clip guardado", &subtitle, clip);
         } else {
             self.notify(text, false);
@@ -366,9 +380,10 @@ impl App {
         }
     }
 
-    /// Lanza el editor de clips (`poro-player.exe`) como proceso aparte.
-    fn open_editor(&self, clip: Option<&Path>) {
-        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-player.exe")));
+    /// Lanza el hub (`poro-hub.exe`: biblioteca, reproductor y editor) como proceso aparte.
+    /// Si ya está abierto, el propio hub se trae al frente y abre el clip pedido.
+    fn open_hub(&self, clip: Option<&Path>) {
+        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-hub.exe")));
         let child = exe.and_then(|exe| {
             let mut cmd = std::process::Command::new(exe);
             if let Some(c) = clip {
@@ -377,7 +392,7 @@ impl App {
             cmd.spawn().ok()
         });
         if child.is_none() {
-            self.notify("No se encontró poro-player.exe junto a la app", true);
+            self.notify("No se encontró poro-hub.exe junto a la app", true);
         }
     }
 
@@ -388,8 +403,8 @@ impl App {
                 let t = wide(&text);
                 let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(t.as_ptr()));
             };
+            add(ID_EDITOR, "Abrir Poro (clips)...".into());
             add(ID_SETTINGS, "Ajustes...".into());
-            add(ID_EDITOR, "Editor de clips...".into());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             add(ID_SAVE, format!("Guardar clip ahora\t{}", self.config.hotkey));
             add(ID_FOLDER, "Abrir carpeta de clips".into());
@@ -413,7 +428,7 @@ impl App {
     fn command(&mut self, id: usize) {
         match id {
             ID_SETTINGS => self.open_settings(),
-            ID_EDITOR => self.open_editor(None),
+            ID_EDITOR => self.open_hub(None),
             ID_SAVE => self.save_clip("menú"),
             ID_FOLDER => {
                 let _ = std::fs::create_dir_all(&self.config.output_dir);
@@ -439,10 +454,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+            if event == WM_RBUTTONUP {
                 app.menu();
-            } else if event == WM_LBUTTONDBLCLK {
-                app.open_settings();
+            } else if event == WM_LBUTTONUP {
+                app.open_hub(None);
             }
             LRESULT(0)
         }
@@ -471,7 +486,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         popup::WM_OPEN_CLIP => {
-            app.open_editor(popup::take_clip().as_deref());
+            app.open_hub(popup::take_clip().as_deref());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -529,9 +544,13 @@ fn main() {
     unsafe {
         // Los cuadros de carpeta del sistema necesitan COM en el hilo de la interfaz.
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        // Una sola instancia: dos grabadores competirían por la GPU y el hotkey.
+        // Una sola instancia: dos grabadores competirían por la GPU y el hotkey. Abrir Poro otra
+        // vez (acceso directo, menú Inicio) con la bandeja ya en marcha abre el hub.
         let _single = CreateMutexW(None, true, w!("Local\\PoroTray")).ok();
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Some(hub) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro-hub.exe"))) {
+                let _ = std::process::Command::new(hub).spawn();
+            }
             return;
         }
         let config = match load_or_create(&config_path) {
@@ -583,6 +602,7 @@ fn main() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
         app.add_icon();
         register_shell_verb();
+        spawn_config_watch(hwnd, app.config_path.clone());
         app.register_hotkey();
         app.start_recording();
         tracing::info!("Poro iniciado ({})", app.config_path.display());
