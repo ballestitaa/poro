@@ -69,6 +69,8 @@ Poro comprueba en GitHub si hay una versión nueva al abrir el hub y cada 6 hora
 - **Carátulas**: el hub busca la carátula de cada juego por su nombre en Steam, la App Store y Wikipedia (sin cuenta ni clave; solo se envía el nombre del juego) y la guarda en `caratulas\`. Clic derecho sobre un juego para elegir otra imagen o buscarla otra vez.
 - **Atajos del editor**: espacio, flechas, `,` y `.` (fotograma a fotograma), `I`/`O` (recorte), `F` (pantalla completa), `C` (copiar la imagen), `M` (silencio), Re Pág/Av Pág (clip anterior o siguiente) y Supr.
 - **Poro gigante**: broma activada por defecto; al guardar un clip, un poro ocupa la pantalla segundo y medio. Se quita en ajustes → Acerca de → Broma (`giant_poro` en `config.toml`).
+- **Lectura en voz alta** (al crear o editar una frase): lees un minuto de texto, con trozos de tu frase y charla normal, y Poro lo usa como ejemplos de lo que no debe guardar un clip.
+- **Fuga de Discord**: si lo que activa la voz sube y baja a la vez que la pista de Discord (un amigo que se cuela por el micro), se ignora.
 - **Practicar** (hub → «Tu voz», o el botón «Practicar mi frase» de la biblioteca): graba tu frase las veces que quieras para que te reconozca mejor.
 - **Recortar** (editor de un clip): arrastra los topes de la línea de tiempo o pulsa I / O, y exporta solo ese trozo con tus volúmenes y silencios, sin recodificar el vídeo.
 - **Dudas del detector** (hub → «Tu voz»): si Poro duda sin guardar clip, guarda 3 s del micro (máximo 30, se borran a los 3 días; se puede desactivar en ajustes → Voz) para que digas si dijiste la frase y aprenda de tu voz en partida.

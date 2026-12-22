@@ -77,6 +77,11 @@ pub struct Recorder {
     voice: Option<VoiceHandle>,
 }
 
+/// `true` si la pista graba la aplicación de Discord (también PTB y Canary).
+fn is_discord(track: &TrackConfig) -> bool {
+    track.kind == TrackKind::Process && track.process.as_deref().is_some_and(|p| p.to_ascii_lowercase().starts_with("discord"))
+}
+
 impl Recorder {
     /// Arranca los hilos; devuelve error si el pipeline GPU no puede construirse.
     pub fn start(config: Config) -> Result<Self, RecorderError> {
@@ -127,15 +132,28 @@ impl Recorder {
         let mut running = Vec::new();
         let mut queues = Vec::new();
         let mut voice = None;
-        for track in &config.tracks {
+        // La pista de Discord se copia también al detector para descartar su fuga por el micro.
+        let listens = on_voice.is_some() && config.voice.enabled && config.tracks.iter().any(|t| t.kind == TrackKind::Microphone);
+        let discord = config.tracks.iter().position(|t| listens && is_discord(t));
+        let (mut discord_tx, mut discord_rx) = match discord {
+            Some(_) => {
+                let (tx, rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
+                (Some(tx), Some(rx))
+            }
+            None => (None, None),
+        };
+        for (index, track) in config.tracks.iter().enumerate() {
             let (tx, rx) = rtrb::RingBuffer::new(AUDIO_QUEUE);
             let mut tap = None;
             if let Some(on_voice) = on_voice.as_ref().filter(|_| config.voice.enabled && voice.is_none()) {
                 if track.kind == TrackKind::Microphone {
                     let (tap_tx, tap_rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
-                    voice = Some(clipmachine_voice::spawn(clipmachine_voice::Paths::beside_exe(), tap_rx, on_voice.clone(), config.voice.threshold, config.voice.save_doubts));
+                    voice = Some(clipmachine_voice::spawn(clipmachine_voice::Paths::beside_exe(), tap_rx, discord_rx.take(), on_voice.clone(), config.voice.threshold, config.voice.save_doubts));
                     tap = Some(tap_tx);
                 }
+            }
+            if Some(index) == discord {
+                tap = discord_tx.take();
             }
             running.push((track.name.clone(), spawn_track_tapped(track.clone(), tx, stats.audio.clone(), tap)));
             queues.push((track.name.clone(), rx));

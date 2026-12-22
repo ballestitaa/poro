@@ -6,7 +6,9 @@
 //! Si el usuario ha calibrado su propia frase (`custom_wakeword.bin`, ver [`custom`]), el
 //! clasificador final es un modelo lineal entrenado en local en vez de `poro_clipea_eso.onnx`.
 
+mod bleed;
 pub mod custom;
+pub mod reading;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -31,6 +33,9 @@ const EMB_DIM: usize = 96;
 pub const DEFAULT_THRESHOLD: f32 = 0.65;
 const CONSECUTIVE_FRAMES: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(4);
+const REJECT_COOLDOWN: Duration = Duration::from_millis(1500);
+/// Sin audio de Discord durante este tiempo se olvida lo que había.
+const REFERENCE_STALE: Duration = Duration::from_secs(1);
 
 /// Dónde están `onnxruntime.dll`, los tres modelos y la frase personalizada.
 #[derive(Clone)]
@@ -215,6 +220,12 @@ pub struct Trigger {
 }
 
 impl Trigger {
+    /// Anula un disparo que no vale (fuga de Discord): solo espera un momento, para que tú puedas
+    /// decir la frase justo después.
+    pub fn reject(&mut self, now: Instant) {
+        self.last = now.checked_sub(COOLDOWN - REJECT_COOLDOWN);
+    }
+
     /// `true` cuando hay que guardar un clip.
     pub fn update(&mut self, prob: f32, now: Instant, threshold: f32) -> bool {
         let in_cooldown = self.last.is_some_and(|t| now.duration_since(t) < COOLDOWN);
@@ -284,20 +295,50 @@ impl DoubtWatcher {
 /// Quien recibe el aviso de disparo: la ventana de 16×96 embeddings que lo provocó.
 pub type OnTrigger = Arc<dyn Fn(&[f32]) + Send + Sync>;
 
-/// Arranca el hilo. `on_trigger` guarda el clip.
-pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, on_trigger: OnTrigger, threshold: f32, save_doubts: bool) -> VoiceHandle {
+/// Convierte PCM estéreo a 48 kHz en mono a 16 kHz (media de 3 muestras de cada canal).
+#[derive(Default)]
+struct Downmix {
+    acc: i32,
+    n: u8,
+}
+
+impl Downmix {
+    /// Consume todo lo que haya en `tap` y lo añade a `out`. `false` si no había nada.
+    fn drain(&mut self, tap: &mut rtrb::Consumer<i16>, out: &mut Vec<f32>) -> bool {
+        let n = tap.slots() & !1;
+        if n == 0 {
+            return false;
+        }
+        let Ok(chunk) = tap.read_chunk(n) else { return false };
+        let (a, b) = chunk.as_slices();
+        for frame in a.iter().chain(b).copied().collect::<Vec<_>>().as_chunks::<2>().0 {
+            self.acc += i32::from(frame[0]) + i32::from(frame[1]);
+            self.n += 1;
+            if self.n == 3 {
+                out.push((self.acc / 6) as f32);
+                (self.acc, self.n) = (0, 0);
+            }
+        }
+        chunk.commit_all();
+        true
+    }
+}
+
+/// Arranca el hilo. `on_trigger` guarda el clip. `discord` es el audio de la pista de Discord,
+/// si la hay: con él se descartan los disparos que son su voz colándose por el micro.
+pub fn spawn(paths: Paths, tap: rtrb::Consumer<i16>, discord: Option<rtrb::Consumer<i16>>, on_trigger: OnTrigger, threshold: f32, save_doubts: bool) -> VoiceHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     let threshold = Arc::new(AtomicU32::new(threshold.to_bits()));
     let live = threshold.clone();
     let join = thread::Builder::new()
         .name("voice-trigger".into())
-        .spawn(move || listen(&paths, tap, &on_trigger, &flag, &live, save_doubts))
+        .spawn(move || listen(&paths, tap, discord, &on_trigger, &flag, &live, save_doubts))
         .expect("spawn");
     VoiceHandle { stop, threshold, join: Some(join) }
 }
 
-fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, stop: &AtomicBool, threshold: &AtomicU32, save_doubts: bool) {
+fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb::Consumer<i16>>, on_trigger: &OnTrigger, stop: &AtomicBool, threshold: &AtomicU32, save_doubts: bool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
@@ -322,28 +363,28 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, s
     let mut recent: Vec<f32> = Vec::with_capacity(custom::DOUBT_SAMPLES + CHUNK);
     let mut trigger = Trigger::default();
     let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
-    let (mut acc, mut acc_n) = (0i32, 0u8);
+    let (mut mic_mix, mut discord_mix) = (Downmix::default(), Downmix::default());
+    let mut bleed = bleed::Bleed::default();
+    let mut reference: Vec<f32> = Vec::new();
+    let mut reference_at = Instant::now();
     while !stop.load(Relaxed) {
-        let n = tap.slots();
-        if n == 0 {
+        // Discord se lee antes que el micro: la fuga llega al micro después.
+        if let Some(discord) = &mut discord {
+            reference.clear();
+            if discord_mix.drain(discord, &mut reference) {
+                bleed.push_reference(&reference);
+                reference_at = Instant::now();
+            } else if reference_at.elapsed() > REFERENCE_STALE {
+                bleed.clear_reference();
+            }
+        }
+        if !mic_mix.drain(&mut tap, &mut pending) {
             thread::sleep(Duration::from_millis(25));
             continue;
         }
-        let Ok(chunk) = tap.read_chunk(n) else { continue };
-        let (a, b) = chunk.as_slices();
-        // Estéreo a 48 kHz -> mono a 16 kHz (media de 3 muestras de cada canal).
-        for frame in a.iter().chain(b).copied().collect::<Vec<_>>().as_chunks::<2>().0 {
-            acc += i32::from(frame[0]) + i32::from(frame[1]);
-            acc_n += 1;
-            if acc_n == 3 {
-                pending.push((acc / 6) as f32);
-                acc = 0;
-                acc_n = 0;
-            }
-        }
-        chunk.commit_all();
         while pending.len() >= CHUNK {
             let block: Vec<f32> = pending.drain(..CHUNK).collect();
+            bleed.push_mic(&block);
             match detector.feed(&block) {
                 Ok(prob) => {
                     // Con la ventana de ajustes abierta se publica la probabilidad, para el medidor.
@@ -354,8 +395,13 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, s
                     let now = Instant::now();
                     let training = custom::is_training(paths);
                     let fired = trigger.update(prob, now, limit);
+                    // Solo se compara cuando importa: al disparar o al dudar.
+                    let leaked = prob >= custom::DOUBT_MIN_PROB.min(limit) && bleed.is_bleed();
                     if fired {
-                        if training {
+                        if leaked {
+                            tracing::info!("voz: frase oída por Discord (parecido {:.2}); se ignora", bleed.similarity());
+                            trigger.reject(now);
+                        } else if training {
                             tracing::info!("voz: frase detectada mientras se entrena; se ignora");
                         } else {
                             tracing::info!("voz: frase detectada ({prob:.2})");
@@ -366,7 +412,7 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, on_trigger: &OnTrigger, s
                         recent.extend_from_slice(&block);
                         let excess = recent.len().saturating_sub(custom::DOUBT_SAMPLES);
                         recent.drain(..excess);
-                        if let Some(audio) = doubts.update(prob, limit, fired || training, &recent, now) {
+                        if let Some(audio) = doubts.update(prob, limit, fired || training || leaked, &recent, now) {
                             match custom::save_doubt(paths, &audio) {
                                 Ok(file) => tracing::info!("voz: duda guardada: {}", file.display()),
                                 Err(e) => tracing::warn!("voz: no se pudo guardar la duda: {e}"),

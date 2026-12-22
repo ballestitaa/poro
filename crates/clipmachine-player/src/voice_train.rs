@@ -18,7 +18,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 
 use clipmachine_core::TrackKind;
 use clipmachine_voice::custom::{self, Report};
-use clipmachine_voice::Paths;
+use clipmachine_voice::{reading, Paths};
 
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_PURGE};
@@ -33,6 +33,9 @@ const RATE: usize = 16_000;
 const PREROLL: usize = RATE;
 /// Lo que dura lo que se dice después de pulsar.
 const SPEAK: usize = 2 * RATE;
+/// Lectura en voz alta: lo mínimo que sirve y donde se corta sola.
+const READ_MIN: usize = 30 * RATE;
+const READ_MAX: usize = 120 * RATE;
 
 /// Audio del micro ya convertido a mono, 16 kHz y escala i16, compartido con el callback de cpal.
 struct Shared {
@@ -246,7 +249,10 @@ pub fn retrain_message(result: Result<custom::Retrained, String>) -> (String, bo
 enum Rec {
     Idle,
     Recording(usize),
-    Training(mpsc::Receiver<Result<Report, String>>),
+    /// Resultado y, si hubo lectura, cuántos clips se habrían guardado en la parte de prueba.
+    Training(mpsc::Receiver<Result<(Report, Option<usize>), String>>),
+    /// Grabando la lectura en voz alta.
+    Reading,
     /// Grabando una práctica de la frase activa.
     Practicing,
 }
@@ -275,6 +281,8 @@ enum Act {
     UseDefault,
     Back,
     Record(usize),
+    Read,
+    StopReading,
     Play(usize),
     Save,
     PlayDoubt(usize),
@@ -295,6 +303,10 @@ pub struct VoicePage {
     rec: Rec,
     phrases: Vec<String>,
     confirm_delete: Option<String>,
+    /// La frase escrita de la frase en edición, para preparar la lectura.
+    phrase_text: String,
+    /// Sensibilidad configurada: con ella se prueba el modelo sobre la lectura.
+    threshold: f32,
     /// Aviso o error para el usuario (toma sin voz, fallo al entrenar…).
     message: Option<(String, bool)>,
     /// Dudas guardadas por el detector (de la más reciente a la más antigua).
@@ -315,7 +327,7 @@ impl VoicePage {
         let paths = Paths::beside_exe();
         let phrases = list_phrases(&paths.data_dir);
         let doubts = custom::list_doubts(&paths);
-        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, message: None, doubts, retrain: None, scores: HashMap::new(), scoring: None, quiet_until: std::time::Instant::now(), was_quiet: false }
+        Self { paths, device, mic: None, screen: Screen::Home, rec: Rec::Idle, phrases, confirm_delete: None, phrase_text: String::new(), threshold: config.map_or(clipmachine_voice::DEFAULT_THRESHOLD, |c| c.voice.threshold), message: None, doubts, retrain: None, scores: HashMap::new(), scoring: None, quiet_until: std::time::Instant::now(), was_quiet: false }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -335,6 +347,7 @@ impl VoicePage {
 
     fn open_editor(&mut self, name: String, existed: bool) {
         self.message = None;
+        self.phrase_text = std::fs::read_to_string(self.dir(&name).join(reading::PHRASE_FILE)).unwrap_or_default();
         self.mic = Some(Mic::open(self.device.as_deref()));
         self.screen = Screen::Editor(Editor { name, existed });
     }
@@ -388,6 +401,64 @@ impl VoicePage {
             self.message = Some((e, true));
         } else {
             self.message = Some((format!("Toma {} guardada. Escúchala para comprobarla.", index + 1), false));
+        }
+    }
+
+    /// Carpeta de la frase en edición; la crea. `None` (con aviso) si no se puede.
+    fn editor_dir(&mut self) -> Option<PathBuf> {
+        let Screen::Editor(editor) = &self.screen else { return None };
+        let dir = self.dir(&clean_name(&editor.name));
+        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(reading::PHRASE_FILE), self.phrase_text.trim())) {
+            Ok(()) => Some(dir),
+            Err(e) => {
+                self.message = Some((format!("No se pudo guardar la frase: {e}"), true));
+                None
+            }
+        }
+    }
+
+    fn start_reading(&mut self) {
+        stop_playing();
+        if self.editor_dir().is_none() {
+            return;
+        }
+        let Some(Ok(mic)) = &self.mic else { return };
+        if let Ok(mut pcm) = mic.shared.pcm.lock() {
+            let excess = pcm.len().saturating_sub(PREROLL);
+            pcm.drain(..excess);
+        }
+        mic.shared.recording.store(true, Relaxed);
+        self.message = None;
+        self.rec = Rec::Reading;
+    }
+
+    /// Cierra la lectura y la guarda, si dura lo suficiente.
+    fn stop_reading(&mut self) {
+        let Some(Ok(mic)) = &self.mic else { return };
+        mic.shared.recording.store(false, Relaxed);
+        let pcm = mic.shared.pcm.lock().map(|p| p.clone()).unwrap_or_default();
+        self.rec = Rec::Idle;
+        let Some(dir) = self.editor_dir() else { return };
+        self.message = Some(if pcm.len() < READ_MIN {
+            (format!("La lectura es muy corta: lee al menos {} segundos.", READ_MIN / RATE), true)
+        } else if !custom::has_voice(&pcm) {
+            ("No te he oído. Acércate al micrófono y vuelve a leer.".into(), true)
+        } else {
+            match custom::write_wav(&dir.join(reading::FILE), &pcm) {
+                Ok(()) => ("Lectura guardada. Pulsa «Guardar y activar».".into(), false),
+                Err(e) => (e, true),
+            }
+        });
+    }
+
+    fn poll_reading(&mut self) {
+        if !matches!(self.rec, Rec::Reading) {
+            return;
+        }
+        custom::mark_training(&self.paths);
+        let got = self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len())).unwrap_or(0);
+        if got >= READ_MAX {
+            self.stop_reading();
         }
     }
 
@@ -464,10 +535,15 @@ impl VoicePage {
                 return;
             }
         };
-        let (paths, out) = (self.paths.clone(), dir.join("model.bin"));
+        if self.editor_dir().is_none() {
+            return;
+        }
+        let (paths, out, threshold) = (self.paths.clone(), dir.join("model.bin"), self.threshold);
         let (tx, rx) = mpsc::channel();
         let _ = std::thread::Builder::new().name("voice-train".into()).spawn(move || {
-            let _ = tx.send(custom::train_with_extra(&paths, &takes, Some(&dir), &out));
+            let result = custom::check_reading(&paths, &takes, &dir, threshold)
+                .and_then(|fired| custom::train_with_extra(&paths, &takes, Some(&dir), &out).map(|report| (report, fired)));
+            let _ = tx.send(result);
         });
         self.message = None;
         self.rec = Rec::Training(rx);
@@ -484,13 +560,19 @@ impl VoicePage {
         };
         self.rec = Rec::Idle;
         match result.and_then(|report| activate(&self.paths.data_dir, &name).map(|()| report)) {
-            Ok(report) => {
+            Ok((report, fired)) => {
                 let mut text = format!("Listo: «{name}» está activa. La bandeja la recargará en unos segundos.");
-                if report.positive_mean < 0.8 {
-                    text.push_str(" Las tomas se parecen poco entre sí; puede fallar. Regraba las que suenen distinto.");
+                let weak = report.positive_mean < 0.8 || report.takes_detected * 4 < report.takes * 3;
+                if weak {
+                    text.push_str(" Puede que te cueste que te oiga: regraba las tomas que suenen distinto o baja la exigencia en Ajustes.");
+                }
+                match fired {
+                    Some(0) => text.push_str(" En la prueba con tu lectura no se disparó ninguna vez."),
+                    Some(n) => text.push_str(&format!(" Ojo: en la prueba con tu lectura se disparó {n} veces; prueba una frase más larga.")),
+                    None => {}
                 }
                 self.go_home();
-                self.message = Some((text, report.positive_mean < 0.8));
+                self.message = Some((text, weak));
             }
             Err(e) => self.message = Some((format!("No se pudo entrenar: {e}"), true)),
         }
@@ -590,6 +672,8 @@ impl VoicePage {
                 self.go_home();
             }
             Act::Record(i) => self.start_take(i),
+            Act::Read => self.start_reading(),
+            Act::StopReading => self.stop_reading(),
             Act::Play(i) => {
                 if let Screen::Editor(e) = &self.screen {
                     play(&take_path(&self.dir(&clean_name(&e.name)), i));
@@ -937,6 +1021,10 @@ impl VoicePage {
         let have: Vec<bool> = (0..TAKES).map(|i| take_path(&dir, i).exists()).collect();
         let done = have.iter().filter(|h| **h).count();
         let first_missing = have.iter().position(|h| !h);
+        let mut phrase = self.phrase_text.clone();
+        let has_reading = dir.join(reading::FILE).exists();
+        let reading_now = matches!(self.rec, Rec::Reading);
+        let seconds = if reading_now { self.mic.as_ref().and_then(|m| m.as_ref().ok()).and_then(|m| m.shared.pcm.lock().ok().map(|p| p.len() / RATE)).unwrap_or(0) } else { 0 };
         if Self::back_title(ui, if existed { "Editar frase" } else { "Nueva frase" }, busy) {
             act = Some(Act::Back);
         }
@@ -948,6 +1036,14 @@ impl VoicePage {
                 // El nombre es la carpeta de la frase: no se cambia cuando ya tiene tomas.
                 ui.add_enabled(!existed && done == 0, egui::TextEdit::singleline(&mut name).desired_width(280.0).margin(egui::vec2(12.0, 8.0)));
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Frase").color(MUTED));
+                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut phrase).hint_text("Escribe lo que vas a decir").desired_width(280.0).margin(egui::vec2(12.0, 8.0)));
+            });
+            let words = phrase.split_whitespace().count();
+            if words > 0 && words < 3 {
+                ui.label(RichText::new("Una frase de menos de 3 palabras se dispara sola mucho más.").size(12.5).color(STAR));
+            }
             ui.vertical_centered(|ui| {
                 if let Some(Err(e)) = &self.mic {
                     ui.colored_label(DANGER, format!("No se pudo abrir el micrófono: {e}"));
@@ -958,6 +1054,7 @@ impl VoicePage {
                 let (title, color) = match (&self.rec, first_missing) {
                     (Rec::Recording(i), _) => (format!("Toma {}: di tu frase ahora", i + 1), DANGER),
                     (Rec::Training(_), _) => ("Entrenando…".to_string(), ACCENT),
+                    (Rec::Reading, _) => ("Leyendo…".to_string(), DANGER),
                     (_, Some(i)) => (format!("Pulsa y di tu frase ({} de {TAKES})", i + 1), TEXT),
                     (_, None) => ("Las 8 tomas están listas".to_string(), GOOD),
                 };
@@ -965,6 +1062,39 @@ impl VoicePage {
                 ui.add_space(4.0);
             });
             bar(ui, done as f32 / TAKES as f32, if done == TAKES { GOOD } else { ACCENT });
+        });
+        ui.add_space(14.0);
+        panel_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(bold("Lee en voz alta", 17.0).color(Color32::WHITE));
+                if has_reading {
+                    pill(ui, "Hecho", ON_ACCENT, GOOD);
+                } else {
+                    pill(ui, "Recomendado", STAR, SELECTED);
+                }
+            });
+            ui.label(RichText::new("Un minuto leyendo con tu voz normal y Poro se disparará mucho menos sin querer. No digas tu frase entera mientras lees.").color(MUTED));
+            ui.add_space(8.0);
+            if reading_now {
+                for line in reading::script(&phrase) {
+                    ui.label(RichText::new(line).size(16.0).color(TEXT));
+                }
+                ui.add_space(8.0);
+                let enough = seconds >= READ_MIN / RATE;
+                let text = if enough { "He terminado".to_string() } else { format!("Sigue leyendo ({seconds} de {} s)", READ_MIN / RATE) };
+                ui.add_enabled_ui(enough, |ui| {
+                    if action_button(ui, ic::CHECK, &text, 240.0, Kind::Primary).clicked() {
+                        act = Some(Act::StopReading);
+                    }
+                });
+            } else {
+                ui.add_enabled_ui(!busy && matches!(self.mic, Some(Ok(_))), |ui| {
+                    let label = if has_reading { "Volver a leer" } else { "Empezar a leer" };
+                    if action_button(ui, ic::MIC, label, 180.0, Kind::Normal).clicked() {
+                        act = Some(Act::Read);
+                    }
+                });
+            }
         });
         ui.add_space(14.0);
         panel_card(ui, |ui| {
@@ -1005,12 +1135,14 @@ impl VoicePage {
         if let Screen::Editor(editor) = &mut self.screen {
             editor.name = name;
         }
+        self.phrase_text = phrase;
         act
     }
 
     /// Dibuja la página dentro del panel central.
     pub fn show(&mut self, ctx: &egui::Context, fade: f32) {
         self.poll_take();
+        self.poll_reading();
         self.poll_training();
         self.poll_retrain();
         self.poll_practice();

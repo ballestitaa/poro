@@ -77,7 +77,7 @@ fn spawned_thread_fires_on_a_real_recording() {
     let (mut tx, rx) = rtrb::RingBuffer::new(clipmachine_voice::TAP_SAMPLES);
     let fired = Arc::new(AtomicU32::new(0));
     let counter = fired.clone();
-    let _handle = clipmachine_voice::spawn(p, rx, Arc::new(move |_: &[f32]| {
+    let _handle = clipmachine_voice::spawn(p, rx, None, Arc::new(move |_: &[f32]| {
         counter.fetch_add(1, SeqCst);
     }), clipmachine_voice::DEFAULT_THRESHOLD, false);
     for block in pcm.chunks(4800) {

@@ -29,6 +29,8 @@ const L2: f32 = 0.01;
 const MAGIC: &[u8; 4] = b"PWK1";
 /// Veces que se repite cada falso positivo marcado por el usuario al entrenar.
 const EXTRA_REPEAT: usize = 8;
+/// Veces que cuenta cada ventana de la lectura: tu voz tiene que pesar frente a las de fábrica.
+const READING_REPEAT: usize = 3;
 
 /// `sigmoid(w · x + b)`.
 pub struct LinearModel {
@@ -287,6 +289,17 @@ pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], phrase_dir: Option<&P
         }
     }
     let mut neg = load_negatives(&paths.model_dir.join("neg_embeddings.bin"))?;
+    // Lo que el usuario leyó en voz alta: su voz y su micro diciendo cosas que no son la frase.
+    if let Some(file) = phrase_dir.map(|d| d.join(crate::reading::FILE)).filter(|f| f.exists()) {
+        match read_wav(&file).and_then(|pcm| all_windows(&mut features, &pcm)) {
+            Ok(windows) => {
+                for _ in 0..READING_REPEAT {
+                    neg.extend_from_slice(&windows);
+                }
+            }
+            Err(e) => tracing::warn!("voz: lectura {}: {e}", file.display()),
+        }
+    }
     // Los falsos positivos que el usuario ha marcado pesan más que un negativo normal: cada uno
     // se repite para que no se pierda entre las 2000 ventanas de base.
     migrate_negatives(paths);
@@ -303,6 +316,59 @@ pub fn train_with_extra(paths: &Paths, takes: &[Vec<f32>], phrase_dir: Option<&P
         .count();
     model.save(out)?;
     Ok(report)
+}
+
+/// Todas las ventanas de una grabación larga, una cada 80 ms.
+fn all_windows(features: &mut Features, pcm: &[f32]) -> Result<Vec<f32>, String> {
+    features.reset();
+    let mut out = Vec::new();
+    for (i, block) in pcm.as_chunks::<CHUNK>().0.iter().enumerate() {
+        features.push(block)?;
+        if i + 1 >= WARMUP + EMB_FRAMES {
+            out.extend_from_slice(&features.emb_buf);
+        }
+    }
+    if out.is_empty() {
+        return Err("la grabación es demasiado corta".into());
+    }
+    Ok(out)
+}
+
+/// Comprueba la lectura: entrena sin su último quinto y cuenta cuántas veces se habría guardado
+/// un clip en esa parte, que el modelo no ha visto. `None` si no hay lectura.
+pub fn check_reading(paths: &Paths, takes: &[Vec<f32>], phrase_dir: &Path, threshold: f32) -> Result<Option<usize>, String> {
+    let file = phrase_dir.join(crate::reading::FILE);
+    if !file.exists() {
+        return Ok(None);
+    }
+    let pcm = read_wav(&file)?;
+    let (seen, unseen) = pcm.split_at(pcm.len() * 4 / 5);
+    // Carpeta aparte con solo la parte que sí se entrena y los positivos y negativos reales.
+    let tmp = phrase_dir.join("check.tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let result = (|| {
+        for name in [POSITIVES_FILE, NEGATIVES_FILE] {
+            if phrase_dir.join(name).exists() {
+                std::fs::copy(phrase_dir.join(name), tmp.join(name)).map_err(|e| e.to_string())?;
+            }
+        }
+        write_wav(&tmp.join(crate::reading::FILE), seen)?;
+        let model_file = tmp.join("model.bin");
+        train_with_extra(paths, takes, Some(&tmp), &model_file)?;
+        let model = LinearModel::load(&model_file)?;
+        let mut features = Features::new(paths)?;
+        let mut trigger = crate::Trigger::default();
+        let start = std::time::Instant::now();
+        let mut fired = 0;
+        for (i, window) in all_windows(&mut features, unseen)?.as_chunks::<FEATURES>().0.iter().enumerate() {
+            let now = start + std::time::Duration::from_millis(80 * i as u64);
+            fired += usize::from(trigger.update(model.predict(window), now, threshold));
+        }
+        Ok(Some(fired))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result
 }
 
 const TRAINING_FLAG: &str = "voice_training.lock";
