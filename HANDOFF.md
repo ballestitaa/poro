@@ -338,3 +338,9 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Lectura en voz alta** (`reading.rs`, editor de frases): se guarda `reading.wav` en la carpeta de la frase y todas sus ventanas son negativos (contadas 3 veces). La frase escrita (`phrase.txt`) sirve para preparar trozos parecidos y quitar las líneas que la contengan. Al guardar, `check_reading` entrena sin el último quinto de la lectura y avisa de cuántos clips se habrían guardado en esa parte. El reentrenado también usa la lectura.
 - **Comprobado**: clippy sin avisos y tests en verde (incluidos los del filtro, con audio sintético). Una prueba temporal con las 8 tomas reales y una lectura de ruido sintético entrenó bien (8/8 tomas reconocidas).
 - **Sin verificar**: el filtro con una fuga real de cascos y hablando encima de Discord (los umbrales `MIN_CORRELATION` y los desfases pueden necesitar ajuste; el log `clipmachine.log` anota «frase oída por Discord» con el parecido), cuánto bajan los falsos positivos con una lectura de voz real y la pantalla nueva del editor (no se ha visto). No cubre Discord en el navegador, el sonido del juego ni una pista de Discord añadida con la bandeja ya en marcha.
+
+## 2.6.3: frases propias dichas deprisa
+
+- Con una frase propia, 2 lecturas seguidas (160 ms) de 0,9 o más ya disparan; el resto sigue pidiendo 3 (240 ms). La frase de fábrica no cambia.
+- `poro.log` anota «la frase superó el umbral pero duró poco» cuando una racha se queda corta.
+- **Sin verificar**: que esto sea lo que le pasaba a la frase «rubén clipea eso» (no hay log del fallo) y si suben los falsos positivos.

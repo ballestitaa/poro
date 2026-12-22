@@ -32,6 +32,10 @@ const EMB_DIM: usize = 96;
 /// Probabilidad mínima para contar un frame como acierto, si la configuración no dice otra cosa.
 pub const DEFAULT_THRESHOLD: f32 = 0.65;
 const CONSECUTIVE_FRAMES: u32 = 3;
+/// Con una frase propia bastan 2 frames si la probabilidad llega a esto: dicha deprisa, el pico
+/// puede no durar 3.
+const SURE_PROB: f32 = 0.9;
+const SURE_FRAMES: u32 = 2;
 const COOLDOWN: Duration = Duration::from_secs(4);
 const REJECT_COOLDOWN: Duration = Duration::from_millis(1500);
 /// Sin audio de Discord durante este tiempo se olvida lo que había.
@@ -215,7 +219,12 @@ impl Detector {
 /// Umbral, frames seguidos y espera entre disparos (la misma lógica que `test_mic.py`).
 #[derive(Default)]
 pub struct Trigger {
+    /// Frase propia: admite el disparo rápido con [`SURE_PROB`].
+    pub quick: bool,
     hits: u32,
+    sure: u32,
+    /// Frames de la última racha que superó el umbral sin llegar a disparar.
+    missed: Option<u32>,
     last: Option<Instant>,
 }
 
@@ -226,17 +235,26 @@ impl Trigger {
         self.last = now.checked_sub(COOLDOWN - REJECT_COOLDOWN);
     }
 
+    /// La racha que se quedó corta, si la hubo desde la última consulta (para el log).
+    pub fn take_missed(&mut self) -> Option<u32> {
+        self.missed.take()
+    }
+
     /// `true` cuando hay que guardar un clip.
     pub fn update(&mut self, prob: f32, now: Instant, threshold: f32) -> bool {
         let in_cooldown = self.last.is_some_and(|t| now.duration_since(t) < COOLDOWN);
         if prob >= threshold && !in_cooldown {
             self.hits += 1;
+            self.sure = if prob >= SURE_PROB { self.sure + 1 } else { 0 };
         } else {
-            self.hits = 0;
+            if self.hits > 0 {
+                self.missed = Some(self.hits);
+            }
+            (self.hits, self.sure) = (0, 0);
         }
-        if self.hits >= CONSECUTIVE_FRAMES {
+        if self.hits >= CONSECUTIVE_FRAMES || (self.quick && self.sure >= SURE_FRAMES) {
             self.last = Some(now);
-            self.hits = 0;
+            (self.hits, self.sure) = (0, 0);
             return true;
         }
         false
@@ -361,7 +379,7 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
     }
     let mut doubts = DoubtWatcher::default();
     let mut recent: Vec<f32> = Vec::with_capacity(custom::DOUBT_SAMPLES + CHUNK);
-    let mut trigger = Trigger::default();
+    let mut trigger = Trigger { quick: detector.is_custom(), ..Trigger::default() };
     let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
     let (mut mic_mix, mut discord_mix) = (Downmix::default(), Downmix::default());
     let mut bleed = bleed::Bleed::default();
@@ -395,6 +413,9 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
                     let now = Instant::now();
                     let training = custom::is_training(paths);
                     let fired = trigger.update(prob, now, limit);
+                    if let Some(frames) = trigger.take_missed() {
+                        tracing::info!("voz: la frase superó el umbral pero duró poco ({frames} lecturas)");
+                    }
                     // Solo se compara cuando importa: al disparar o al dudar.
                     let leaked = prob >= custom::DOUBT_MIN_PROB.min(limit) && bleed.is_bleed();
                     if fired {
@@ -451,6 +472,22 @@ mod tests {
         assert!(!t.update(0.9, later, 0.65));
         assert!(!t.update(0.9, later, 0.65));
         assert!(t.update(0.9, later, 0.65));
+    }
+
+    #[test]
+    fn a_custom_phrase_said_fast_fires_with_two_sure_frames() {
+        let t0 = Instant::now();
+        let mut custom = Trigger { quick: true, ..Trigger::default() };
+        assert!(!custom.update(0.99, t0, 0.65));
+        assert!(custom.update(0.95, t0, 0.65));
+        let mut unsure = Trigger { quick: true, ..Trigger::default() };
+        assert!(!unsure.update(0.8, t0, 0.65));
+        assert!(!unsure.update(0.95, t0, 0.65));
+        assert!(!unsure.update(0.1, t0, 0.65));
+        assert_eq!(unsure.take_missed(), Some(2));
+        let mut factory = Trigger::default();
+        assert!(!factory.update(0.99, t0, 0.65));
+        assert!(!factory.update(0.99, t0, 0.65), "la frase de fábrica sigue pidiendo 3");
     }
 
     #[test]

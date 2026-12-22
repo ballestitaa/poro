@@ -358,7 +358,7 @@ pub fn check_reading(paths: &Paths, takes: &[Vec<f32>], phrase_dir: &Path, thres
         train_with_extra(paths, takes, Some(&tmp), &model_file)?;
         let model = LinearModel::load(&model_file)?;
         let mut features = Features::new(paths)?;
-        let mut trigger = crate::Trigger::default();
+        let mut trigger = crate::Trigger { quick: true, ..Default::default() };
         let start = std::time::Instant::now();
         let mut fired = 0;
         for (i, window) in all_windows(&mut features, unseen)?.as_chunks::<FEATURES>().0.iter().enumerate() {
