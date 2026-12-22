@@ -1,5 +1,10 @@
-//! Única frontera FFI con `nvEncodeAPI64.dll`: H.264, modo asíncrono, zero-copy
-//! sobre texturas `ID3D11Texture2D` NV12. Bindings crudos: `kodecs_nvenc::sys`.
+//! Codificadores H.264 por hardware, zero-copy sobre texturas `ID3D11Texture2D` NV12.
+//! Este módulo es la única frontera FFI con `nvEncodeAPI64.dll` (NVIDIA, modo asíncrono,
+//! bindings crudos de `kodecs_nvenc::sys`); `mf` cubre AMD e Intel con Media Foundation.
+
+mod mf;
+
+pub use mf::MfEncoder;
 
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr};
@@ -34,6 +39,12 @@ pub trait HardwareVideoEncoder: Send {
     fn submit_frame(&mut self, pool_idx: usize, pts_us: QpcUs, force_idr: bool) -> Result<(), EncoderError>;
     /// Devuelve el siguiente AU terminado, sin bloquear.
     fn poll_bitstream(&mut self) -> Result<Option<EncodedVideoPacket>, EncoderError>;
+    /// Espera al frame más antiguo en vuelo (para vaciar al cerrar).
+    fn wait_bitstream(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError>;
+    /// Se puede enviar ya un frame desde esta superficie del pool.
+    fn free_slot(&self, idx: usize) -> bool;
+    /// Evento que se señala cuando hay un frame terminado, si el codificador ofrece uno.
+    fn pending_event(&self) -> Option<HANDLE>;
     fn reconfigure(&mut self, cfg: &VideoEncoderConfig) -> Result<(), EncoderError>;
 }
 
@@ -213,22 +224,6 @@ impl NvencEncoder {
         rc.vbvInitialDelay = cfg.bitrate_bps;
     }
 
-    /// Superficie sin frame en vuelo.
-    pub fn free_slot(&self, idx: usize) -> bool {
-        self.slots.get(idx).is_some_and(|s| s.mapped.is_null())
-    }
-
-    /// Evento (manual-reset) del frame más antiguo en vuelo, para esperarlo
-    /// junto a otros handles sin bloquear por separado.
-    pub fn pending_event(&self) -> Option<HANDLE> {
-        self.pending.front().map(|p| self.slots[p.slot].event)
-    }
-
-    /// Espera al frame más antiguo en vuelo (para vaciar al cerrar).
-    pub fn wait_bitstream(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError> {
-        self.receive(timeout_ms)
-    }
-
     fn receive(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError> {
         let Some(front) = self.pending.front() else { return Ok(None) };
         let (idx, pts_us) = (front.slot, front.pts_us);
@@ -367,6 +362,21 @@ impl HardwareVideoEncoder for NvencEncoder {
 
     fn poll_bitstream(&mut self) -> Result<Option<EncodedVideoPacket>, EncoderError> {
         self.receive(0)
+    }
+
+    fn wait_bitstream(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError> {
+        self.receive(timeout_ms)
+    }
+
+    /// Superficie sin frame en vuelo.
+    fn free_slot(&self, idx: usize) -> bool {
+        self.slots.get(idx).is_some_and(|s| s.mapped.is_null())
+    }
+
+    /// Evento (manual-reset) del frame más antiguo en vuelo, para esperarlo
+    /// junto a otros handles sin bloquear por separado.
+    fn pending_event(&self) -> Option<HANDLE> {
+        self.pending.front().map(|p| self.slots[p.slot].event)
     }
 
     /// Cambia bitrate/GOP/fps en caliente (la resolución exige una sesión nueva).

@@ -24,7 +24,7 @@ pub use processor::{create_nv12_texture, ComputeProcessor};
 pub enum GraphicsError {
     #[error("D3D11/DXGI: {0}")]
     Windows(#[from] windows::core::Error),
-    #[error("no hay GPU NVIDIA con el monitor {0} conectado")]
+    #[error("no hay ninguna tarjeta gráfica con el monitor {0} conectado")]
     NoOutput(u32),
     #[error("compilando el shader: {0}")]
     Shader(String),

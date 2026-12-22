@@ -288,7 +288,7 @@ pub fn default_tracks() -> Vec<TrackConfig> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Índice de monitor entre los conectados a la GPU NVIDIA.
+    /// Índice de monitor entre los conectados a la GPU NVIDIA (sin NVIDIA, entre todos).
     pub monitor: u32,
     /// Segundos que conserva el replay buffer.
     pub buffer_seconds: u32,

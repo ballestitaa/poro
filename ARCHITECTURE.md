@@ -8,7 +8,7 @@
 
 | Dimensión | Objetivo / Restricción |
 | :--- | :--- |
-| **Plataforma** | Windows 11 (x64), GPU NVIDIA con soporte NVENC (Turing / RTX 20xx o superior recomendado). |
+| **Plataforma** | Windows 11 (x64), GPU NVIDIA con soporte NVENC (Turing / RTX 20xx o superior recomendado). AMD e Intel codifican con Media Foundation (ADR del codificador en `DECISIONS.md`). |
 | **Impacto de rendimiento** | ~0–3% FPS en juego. Cero *readback* de frames sin comprimir a CPU (`VRAM -> VRAM -> Bitstream`). |
 | **Integridad / Anti-cheat** | **Cero** DLL injection, **cero** hooks en procesos de juego. Solo APIs oficiales de Windows (DXGI/WGC, WASAPI). |
 | **Disco** | **Cero** escritura continua en disco durante la grabación pasiva. Solo escritura asíncrona al disparar un clip. |

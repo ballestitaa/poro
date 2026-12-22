@@ -4,7 +4,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 
 ## Qué hace
 
-- **Captura de pantalla completa** con la GPU NVIDIA (NVENC, H.264) y un buffer circular en RAM (unos 100 MB con la configuración por defecto).
+- **Captura de pantalla completa** con la tarjeta gráfica (H.264 por hardware: NVENC en NVIDIA, el codificador del controlador en AMD e Intel) y un buffer circular en RAM (unos 100 MB con la configuración por defecto).
 - **Pistas de audio separadas** dentro del mismo MP4: todo el sistema, un micrófono concreto, una aplicación (`Discord.exe`, `Spotify.exe`...) o el juego en primer plano, que se detecta solo. Cada una con su dispositivo y su ganancia automática.
 - **Guardado por atajo** (`F9` por defecto) o **por voz** (di «poro clipea eso»; modelo openWakeWord entrenado para Poro que se ejecuta sin conexión con ONNX Runtime). Desde el hub, «Tu voz» te deja crear tus propias frases: grabas 8 tomas, las escuchas, regrabas las que no te gusten y se entrena en local en un segundo. Puedes guardar varias frases y activar una cada vez; un botón vuelve a «poro clipea eso».
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
@@ -24,7 +24,7 @@ Para **actualizar**, ejecuta el instalador de la versión nueva: detecta la inst
 
 ### Requisitos
 
-- Windows 11 (probado en 24H2/25H2) y una **GPU NVIDIA** con NVENC.
+- Windows 11 (probado en 24H2/25H2) y una tarjeta gráfica con codificador H.264 por hardware. Está probado con **NVIDIA**; en **AMD** e Intel todavía no se ha probado en un equipo real.
 - Un micrófono, si quieres el guardado por voz.
 
 ## Compilar

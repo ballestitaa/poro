@@ -1,4 +1,4 @@
-//! Hilo `video-capture-encode`: pacer a fps constante, DDA -> compute -> NVENC.
+//! Hilo `video-capture-encode`: pacer a fps constante, DDA -> compute -> codificador (NVENC o Media Foundation).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -11,7 +11,7 @@ use clipmachine_capture::{
     GpuFrameProcessor, GraphicsError, VideoCaptureSource,
 };
 use clipmachine_core::{now_us, Config, EncodedVideoPacket, MmcssBoost, QpcUs, VideoEncoderConfig};
-use clipmachine_nvenc::{HardwareVideoEncoder, NvencEncoder};
+use clipmachine_nvenc::{HardwareVideoEncoder, MfEncoder, NvencEncoder};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -38,8 +38,8 @@ pub struct Args {
 }
 
 struct Pipeline {
-    // Orden de campos = orden de destrucción: NVENC -> pool -> shader -> DDA -> device.
-    encoder: NvencEncoder,
+    // Orden de campos = orden de destrucción: codificador -> pool -> shader -> DDA -> device.
+    encoder: Box<dyn HardwareVideoEncoder>,
     pool: Vec<ID3D11Texture2D>,
     processor: ComputeProcessor,
     /// Último frame del escritorio, copiado en VRAM para soltar DDA cuanto antes.
@@ -80,7 +80,11 @@ impl Pipeline {
         let pool = (0..POOL)
             .map(|_| create_nv12_texture(&gpu.device, video.width, video.height))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut encoder = NvencEncoder::new(&gpu.device, &video)?;
+        let mut encoder: Box<dyn HardwareVideoEncoder> = if gpu.is_nvidia() {
+            Box::new(NvencEncoder::new(&gpu.device, &video)?)
+        } else {
+            Box::new(MfEncoder::new(&gpu.device, &video)?)
+        };
         encoder.register_input_pool(&pool)?;
         Ok(Self {
             params: ColorAndScaleParams {
@@ -167,7 +171,7 @@ impl Pipeline {
         self.retry_at = now_us() + ms * 1000;
     }
 
-    /// Procesa `latest` al siguiente slot y lo envía a NVENC.
+    /// Procesa `latest` al siguiente slot y lo envía al codificador.
     fn encode(&mut self, pts: QpcUs, force_idr: bool, stats: &Stats) -> Result<bool, RecorderError> {
         let Some(latest) = &self.latest else { return Ok(false) };
         let slot = self.next_slot;
@@ -233,7 +237,7 @@ impl Pacer {
     }
 
     /// Duerme hasta `deadline`. Devuelve `true` si antes se señaló `wake`
-    /// (NVENC terminó un frame).
+    /// (el codificador terminó un frame).
     fn sleep_until(&self, deadline: QpcUs, wake: Option<HANDLE>) -> bool {
         let now = now_us();
         if deadline <= now {
@@ -291,7 +295,7 @@ pub fn run(args: Args) {
     let elapsed_ticks = || ((now_us() - start) as f64 / period) as u64;
 
     while !stop.load(Relaxed) {
-        // Mientras espera el tick, recoge los frames según NVENC los termina.
+        // Mientras espera el tick, recoge los frames según el codificador los termina.
         let mut drain_error = None;
         while let Some(p) = pipeline.as_mut() {
             if !pacer.sleep_until(due(tick), p.encoder.pending_event()) {
@@ -360,7 +364,7 @@ pub fn run(args: Args) {
 
     if let Some(p) = pipeline.as_mut() {
         if let Err(e) = sink.drain(p, 500, &stats) {
-            tracing::debug!("vaciando NVENC: {e}");
+            tracing::debug!("vaciando el codificador: {e}");
         }
     }
 }

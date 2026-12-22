@@ -157,3 +157,9 @@ Registro conciso de las elecciones de arquitectura, librerías y APIs, junto con
 - **Decisión**: la ventana de ajustes es `clipmachine-settings.exe` (eframe + egui, tema oscuro propio), lanzada por la bandeja y comunicada solo por el archivo `config.toml` y el código de salida. Se probó leer la vibrance digital de NVIDIA por NVAPI y aplicarla como saturación, pero se retiró: el usuario prefiere cero heurísticas sobre el driver y color solo manual (`[color]` en `config.toml`).
 - **Por qué**: eframe necesita el hilo principal para su bucle de eventos, que ya ocupa la bandeja; un proceso aparte evita mezclar bucles y no cuesta memoria cuando está cerrada. Aviso: DDA captura antes de la etapa de salida de la GPU, así que la vibrance del driver no entra en el clip.
 - **Costes**: añade `eframe` y `rfd` (compilación más larga, ~1,5 min en limpio); `config.toml` pierde los comentarios al guardar desde la ventana.
+
+## ADR-020: AMD e Intel codifican con Media Foundation
+
+- **Decisión**: con una tarjeta NVIDIA se sigue usando NVENC directo; con cualquier otra, el MFT H.264 por hardware de Media Foundation del mismo adaptador (`clipmachine-nvenc/src/mf.rs`), sobre las mismas texturas NV12 en VRAM.
+- **Por qué**: lo instala el propio controlador, no añade dependencias y sirve para AMD e Intel con un solo camino. Integrar el SDK AMF de AMD exigiría bindings C++ propios y solo cubriría AMD.
+- **Costes**: sus eventos no son un `HANDLE`, así que los paquetes se recogen una vez por tick (unos 16 ms de latencia a 60 fps, sin efecto en el clip). Cada controlador admite un subconjunto de los ajustes de `ICodecAPI`.

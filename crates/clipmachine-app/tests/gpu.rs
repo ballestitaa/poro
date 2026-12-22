@@ -3,7 +3,7 @@
 
 use clipmachine_capture::*;
 use clipmachine_core::{ColorConfig, Config, StretchMode, VideoEncoderConfig};
-use clipmachine_nvenc::{HardwareVideoEncoder, NvencEncoder};
+use clipmachine_nvenc::{HardwareVideoEncoder, MfEncoder, NvencEncoder};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 
@@ -130,6 +130,36 @@ fn nvenc_emits_idr_every_second_and_accepts_reconfigure() {
     enc.reconfigure(&VideoEncoderConfig { bitrate_bps: 2_000_000, ..cfg }).unwrap();
     enc.submit_frame(0, 75 * 33_333, false).unwrap();
     assert!(enc.wait_bitstream(2000).unwrap().unwrap().is_idr);
+}
+
+/// El camino de AMD e Intel. Aquí corre sobre el codificador de Media Foundation de la tarjeta
+/// que haya en la máquina.
+#[test]
+fn media_foundation_encodes_h264_with_an_idr_every_second() {
+    let gpu = gpu();
+    let (w, h) = (1280, 720);
+    let cfg = VideoEncoderConfig { width: w, height: h, fps: 30, bitrate_bps: 4_000_000 };
+    let pool: Vec<_> = (0..4).map(|_| create_nv12_texture(&gpu.device, w, h).unwrap()).collect();
+    let mut enc = MfEncoder::new(&gpu.device, &cfg).unwrap();
+    enc.register_input_pool(&pool).unwrap();
+    let mut out = Vec::new();
+    let (mut sent, mut tries) = (0u64, 0);
+    while out.len() < 75 {
+        out.extend(enc.poll_bitstream().unwrap());
+        let slot = sent as usize % 4;
+        if sent < 75 && enc.free_slot(slot) {
+            enc.submit_frame(slot, sent * 33_333, sent == 0).unwrap();
+            sent += 1;
+        }
+        tries += 1;
+        assert!(tries < 5000, "enviados {sent}, recibidos {}", out.len());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let idr: Vec<u64> = out.iter().filter(|p| p.is_idr).map(|p| p.sequence).collect();
+    assert_eq!(idr, [0, 30, 60]);
+    let first = &out[0].payload;
+    assert!(first.windows(4).any(|x| x[..3] == [0, 0, 1] && x[3] & 0x1f == 7), "falta el SPS");
+    assert!(first.windows(4).any(|x| x[..3] == [0, 0, 1] && x[3] & 0x1f == 8), "falta el PPS");
 }
 
 #[test]
