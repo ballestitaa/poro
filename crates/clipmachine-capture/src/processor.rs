@@ -7,10 +7,10 @@ use std::path::Path;
 use clipmachine_core::StretchMode;
 use windows::core::{s, Interface};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_SHADER_MACRO};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
     DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 
@@ -36,6 +36,46 @@ struct Constants {
     pad0: f32,
     lut_min: [f32; 4],
     lut_max: [f32; 4],
+    src_size: [f32; 2],
+    cursor_pos: [f32; 2],
+    cursor_size: [f32; 2],
+    pad3: [f32; 2],
+}
+
+/// Imagen del puntero del ratón lista para que el shader la componga sobre el frame.
+#[derive(Clone)]
+pub struct CursorSprite {
+    srv: ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+
+impl CursorSprite {
+    /// `black` y `white` son el puntero dibujado sobre fondo negro y sobre fondo blanco
+    /// (BGRA, `width` x `height`).
+    pub fn new(device: &ID3D11Device, width: u32, height: u32, black: &[u8], white: &[u8]) -> Result<Self, GraphicsError> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 2,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let bytes = width as usize * height as usize * 4;
+        assert!(black.len() >= bytes && white.len() >= bytes);
+        let data = [black, white].map(|p| D3D11_SUBRESOURCE_DATA { pSysMem: p.as_ptr().cast(), SysMemPitch: width * 4, SysMemSlicePitch: 0 });
+        let mut texture = None;
+        let mut srv = None;
+        unsafe {
+            device.CreateTexture2D(&desc, Some(data.as_ptr()), Some(&mut texture))?;
+            device.CreateShaderResourceView(&texture.expect("texture"), None, Some(&mut srv))?;
+        }
+        Ok(Self { srv: srv.expect("srv"), size: (width, height) })
+    }
 }
 
 struct Lut {
@@ -49,6 +89,10 @@ pub struct ComputeProcessor {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     shader: ID3D11ComputeShader,
+    /// La misma pasada sin aritmética de color.
+    plain: ID3D11ComputeShader,
+    /// Puntero y su esquina en el escritorio capturado.
+    cursor: Option<(CursorSprite, i32, i32)>,
     constants: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     lut: Option<Lut>,
@@ -79,7 +123,11 @@ pub fn create_nv12_texture(device: &ID3D11Device, width: u32, height: u32) -> Re
     Ok(texture.expect("texture"))
 }
 
-fn compile() -> Result<Vec<u8>, GraphicsError> {
+fn compile(plain: bool) -> Result<Vec<u8>, GraphicsError> {
+    let macros = [
+        D3D_SHADER_MACRO { Name: if plain { s!("PLAIN") } else { s!("COLOR") }, Definition: s!("1") },
+        D3D_SHADER_MACRO::default(),
+    ];
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     let bytes = |b: &ID3DBlob| unsafe {
@@ -90,7 +138,7 @@ fn compile() -> Result<Vec<u8>, GraphicsError> {
             SHADER.as_ptr() as *const c_void,
             SHADER.len(),
             s!("shader.hlsl"),
-            None,
+            Some(macros.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_0"),
@@ -111,12 +159,14 @@ fn compile() -> Result<Vec<u8>, GraphicsError> {
 impl ComputeProcessor {
     pub fn new(gpu: &GpuContext) -> Result<Self, GraphicsError> {
         let device = gpu.device.clone();
-        let bytecode = compile()?;
+        let (bytecode, plain_code) = (compile(false)?, compile(true)?);
         let mut shader = None;
+        let mut plain = None;
         let mut constants = None;
         let mut sampler = None;
         unsafe {
             device.CreateComputeShader(&bytecode, None, Some(&mut shader))?;
+            device.CreateComputeShader(&plain_code, None, Some(&mut plain))?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
                     ByteWidth: size_of::<Constants>() as u32,
@@ -143,12 +193,19 @@ impl ComputeProcessor {
             context: gpu.context.clone(),
             device,
             shader: shader.expect("shader"),
+            plain: plain.expect("shader"),
+            cursor: None,
             constants: constants.expect("buffer"),
             sampler: sampler.expect("sampler"),
             lut: None,
             targets: HashMap::new(),
             source: None,
         })
+    }
+
+    /// Puntero que se compone en los siguientes frames; `None` para no dibujarlo.
+    pub fn set_cursor(&mut self, cursor: Option<(CursorSprite, i32, i32)>) {
+        self.cursor = cursor;
     }
 
     pub fn set_lut(&mut self, lut: &CubeLut) -> Result<(), GraphicsError> {
@@ -234,12 +291,16 @@ impl GpuFrameProcessor for ComputeProcessor {
         let c = &params.color;
         let hdr = u32::from(s.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
         let (lut_size, min, max) = self.lut.as_ref().map_or((2.0, [0.0; 3], [1.0; 3]), |l| (l.size as f32, l.min, l.max));
+        let plain = hdr == 0
+            && self.lut.is_none()
+            && (c.vibrance, c.saturation, c.gamma, c.contrast, c.brightness) == (0.0, 1.0, 1.0, 1.0, 0.0);
+        let cursor = self.cursor.as_ref().filter(|_| hdr == 0);
         let constants = Constants {
             dst_size: [dw, dh],
             content_min: [(dw - content[0]) / 2.0, (dh - content[1]) / 2.0],
             content_size: content,
             rotation,
-            flags: hdr | if self.lut.is_some() { 2 } else { 0 },
+            flags: hdr | if self.lut.is_some() { 2 } else { 0 } | if cursor.is_some() { 4 } else { 0 },
             vibrance: c.vibrance,
             saturation: c.saturation,
             inv_gamma: 1.0 / c.gamma,
@@ -250,23 +311,28 @@ impl GpuFrameProcessor for ComputeProcessor {
             pad0: 0.0,
             lut_min: [min[0], min[1], min[2], 0.0],
             lut_max: [max[0], max[1], max[2], 0.0],
+            src_size: [sw, sh],
+            cursor_pos: cursor.map_or([0.0; 2], |&(_, x, y)| [x as f32, y as f32]),
+            cursor_size: cursor.map_or([1.0; 2], |(s, ..)| [s.size.0 as f32, s.size.1 as f32]),
+            pad3: [0.0; 2],
         };
+        let sprite = cursor.map(|(s, ..)| s.srv.clone());
 
         let srv = self.source.as_ref().expect("fuente").1.clone();
         let views = &self.targets[&key].1;
         let ctx = &self.context;
         unsafe {
             ctx.UpdateSubresource(&self.constants, 0, None, &constants as *const _ as *const c_void, 0, 0);
-            ctx.CSSetShader(&self.shader, None);
+            ctx.CSSetShader(if plain { &self.plain } else { &self.shader }, None);
             ctx.CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            ctx.CSSetShaderResources(0, Some(&[Some(srv), self.lut.as_ref().map(|l| l.srv.clone())]));
+            ctx.CSSetShaderResources(0, Some(&[Some(srv), self.lut.as_ref().map(|l| l.srv.clone()), sprite]));
             ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
             ctx.Dispatch(d.Width.div_ceil(16), d.Height.div_ceil(16), 1);
             // Desenlazar: NVENC va a leer la textura.
             let none: [Option<ID3D11UnorderedAccessView>; 2] = [None, None];
             ctx.CSSetUnorderedAccessViews(0, 2, Some(none.as_ptr()), None);
-            ctx.CSSetShaderResources(0, Some(&[None, None]));
+            ctx.CSSetShaderResources(0, Some(&[None, None, None]));
         }
         Ok(())
     }

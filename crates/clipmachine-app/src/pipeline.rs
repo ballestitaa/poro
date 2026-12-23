@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
 };
 
-use crate::cursor::CursorPainter;
+use crate::cursor::{CursorAt, CursorPainter};
 use crate::{RecorderError, Stats};
 
 const POOL: usize = 4;
@@ -51,6 +51,10 @@ struct Pipeline {
     /// Esquina superior izquierda del monitor en el escritorio virtual.
     origin: (i32, i32),
     next_slot: usize,
+    /// `latest` cambió desde el último frame procesado.
+    fresh: bool,
+    /// Superficie y puntero del último frame procesado.
+    shown: Option<(usize, Option<CursorAt>)>,
     submitted: VecDeque<QpcUs>,
     retry_at: QpcUs,
     attempts: usize,
@@ -101,6 +105,8 @@ impl Pipeline {
             capture,
             gpu,
             next_slot: 0,
+            fresh: false,
+            shown: None,
             submitted: VecDeque::new(),
             retry_at: 0,
             attempts: 0,
@@ -161,6 +167,7 @@ impl Pipeline {
         }
         unsafe { self.gpu.context.CopyResource(self.latest.as_ref().expect("latest"), &frame.texture) };
         self.capture.release_frame()?;
+        self.fresh = true;
         stats.captured.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -171,19 +178,31 @@ impl Pipeline {
         self.retry_at = now_us() + ms * 1000;
     }
 
-    /// Procesa `latest` al siguiente slot y lo envía al codificador.
+    /// Envía el frame actual al codificador. Si ni el escritorio ni el puntero han cambiado se
+    /// reenvía la superficie anterior, sin volver a usar la GPU para procesarla.
     fn encode(&mut self, pts: QpcUs, force_idr: bool, stats: &Stats) -> Result<bool, RecorderError> {
         let Some(latest) = &self.latest else { return Ok(false) };
-        let slot = self.next_slot;
-        if !self.encoder.free_slot(slot) {
-            stats.dropped_busy.fetch_add(1, Relaxed);
-            return Ok(false);
-        }
-        let source = self.cursor.paint(&self.gpu, latest, self.origin).unwrap_or(latest);
-        self.processor.process_to_nv12(source, &self.pool[slot], &self.params)?;
+        let cursor = self.cursor.sample(&self.gpu.device, self.origin);
+        let at = cursor.as_ref().map(|c| c.at);
+        let repeat = self.shown.filter(|&(slot, shown)| !self.fresh && shown == at && self.encoder.free_slot(slot));
+        let slot = match repeat {
+            Some((slot, _)) => slot,
+            None => {
+                let slot = self.next_slot;
+                if !self.encoder.free_slot(slot) {
+                    stats.dropped_busy.fetch_add(1, Relaxed);
+                    return Ok(false);
+                }
+                self.processor.set_cursor(cursor.map(|c| (c.sprite, c.at.x, c.at.y)));
+                self.processor.process_to_nv12(latest, &self.pool[slot], &self.params)?;
+                self.next_slot = (slot + 1) % POOL;
+                self.shown = Some((slot, at));
+                self.fresh = false;
+                slot
+            }
+        };
         self.submitted.push_back(now_us());
         self.encoder.submit_frame(slot, pts, force_idr)?;
-        self.next_slot = (slot + 1) % POOL;
         Ok(true)
     }
 

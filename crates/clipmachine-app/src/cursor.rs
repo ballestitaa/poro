@@ -1,122 +1,123 @@
-//! Dibuja el puntero del ratón sobre el frame. La duplicación de escritorio (DDA) entrega
-//! la imagen sin cursor, así que se compone aquí con GDI sobre una copia en VRAM.
+//! Puntero del ratón. La duplicación de escritorio (DDA) entrega la imagen sin él, así que cada
+//! forma de puntero se dibuja una vez con GDI, se sube a la GPU y el shader la compone en su sitio.
 
-use clipmachine_capture::GpuContext;
-use windows::core::Interface;
-use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+use clipmachine_capture::CursorSprite;
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW, SelectObject, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Dxgi::IDXGISurface1;
-use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, HCURSOR, ICONINFO,
 };
 
+/// Qué puntero hay y dónde: si no cambia (ni el escritorio), el frame es el mismo que el anterior.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CursorAt {
+    shape: isize,
+    /// Esquina superior izquierda dentro del monitor capturado.
+    pub x: i32,
+    pub y: i32,
+}
+
+pub struct Cursor {
+    pub at: CursorAt,
+    pub sprite: CursorSprite,
+}
+
+/// Imagen de una forma de puntero y su punto activo.
+type Shape = (CursorSprite, (i32, i32));
+
 #[derive(Default)]
 pub struct CursorPainter {
-    /// Copia del frame con el puntero encima; solo existe para fuentes BGRA de 8 bits (SDR).
-    target: Option<ID3D11Texture2D>,
-    size: (u32, u32),
-    hotspot: Option<(isize, POINT)>,
-    last_note: String,
+    /// Forma ya subida a la GPU y su punto activo; `None` si esa forma no se pudo dibujar.
+    cached: Option<(isize, Option<Shape>)>,
 }
 
 impl CursorPainter {
-    /// Devuelve la textura con el puntero dibujado, o `None` si no hay que dibujarlo
-    /// (oculto, HDR, o fuera del monitor): entonces se usa el frame original.
-    pub fn paint(&mut self, gpu: &GpuContext, frame: &ID3D11Texture2D, origin: (i32, i32)) -> Option<&ID3D11Texture2D> {
+    /// El puntero tal como está ahora, o `None` si está oculto o no se puede dibujar.
+    pub fn sample(&mut self, device: &ID3D11Device, origin: (i32, i32)) -> Option<Cursor> {
         let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        if let Err(e) = unsafe { GetCursorInfo(&mut info) } {
-            self.note(&format!("GetCursorInfo falló: {e}"));
-            return None;
-        }
+        unsafe { GetCursorInfo(&mut info) }.ok()?;
         if info.flags.0 & CURSOR_SHOWING.0 == 0 {
-            self.note("puntero oculto");
             return None;
         }
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { frame.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-            self.note(&format!("formato de captura {:?}: sin puntero", desc.Format));
-            return None;
-        }
-        if self.target.is_none() || self.size != (desc.Width, desc.Height) {
-            let d = D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
-                ..desc
-            };
-            let mut tex = None;
-            if let Err(e) = unsafe { gpu.device.CreateTexture2D(&d, None, Some(&mut tex)) } {
-                self.note(&format!("no se pudo crear la textura del puntero: {e}"));
-                return None;
+        let shape = info.hCursor.0 as isize;
+        if self.cached.as_ref().is_none_or(|(s, _)| *s != shape) {
+            let drawn = render(device, info.hCursor);
+            if drawn.is_none() {
+                tracing::info!("puntero: no se pudo dibujar su forma");
             }
-            self.target = tex;
-            self.size = (desc.Width, desc.Height);
+            self.cached = Some((shape, drawn));
         }
-        let hotspot = self.hotspot_of(info.hCursor);
-        let x = info.ptScreenPos.x - origin.0 - hotspot.x;
-        let y = info.ptScreenPos.y - origin.1 - hotspot.y;
-        let target = self.target.clone()?;
-        unsafe {
-            gpu.context.CopyResource(&target, frame);
-            let surface: IDXGISurface1 = target.cast().ok()?;
-            let dc = match surface.GetDC(false) {
-                Ok(dc) => dc,
-                Err(e) => {
-                    self.note(&format!("GetDC falló: {e}"));
-                    return None;
-                }
-            };
-            if let Err(e) = DrawIconEx(dc, x, y, info.hCursor.into(), 0, 0, 0, None, DI_NORMAL) {
-                self.note(&format!("DrawIconEx falló: {e}"));
-            }
-            let _ = surface.ReleaseDC(None);
-        }
-        self.target.as_ref()
+        let (sprite, hotspot) = self.cached.as_ref()?.1.as_ref()?;
+        let at = CursorAt { shape, x: info.ptScreenPos.x - origin.0 - hotspot.0, y: info.ptScreenPos.y - origin.1 - hotspot.1 };
+        Some(Cursor { at, sprite: sprite.clone() })
     }
+}
 
-    /// Registra un aviso una sola vez por mensaje distinto.
-    fn note(&mut self, msg: &str) {
-        if self.last_note != msg {
-            tracing::info!("puntero: {msg}");
-            self.last_note = msg.to_string();
-        }
-    }
-
-    /// Punto activo del cursor; se recuerda mientras no cambie la forma.
-    fn hotspot_of(&mut self, cursor: HCURSOR) -> POINT {
-        if let Some((h, p)) = self.hotspot {
-            if h == cursor.0 as isize {
-                return p;
-            }
-        }
+/// Dibuja la forma sobre negro y sobre blanco y la sube a la GPU.
+fn render(device: &ID3D11Device, cursor: HCURSOR) -> Option<Shape> {
+    unsafe {
         let mut icon = ICONINFO::default();
-        let mut p = POINT::default();
-        unsafe {
-            if GetIconInfo(cursor.into(), &mut icon).is_ok() {
-                p = POINT { x: icon.xHotspot as i32, y: icon.yHotspot as i32 };
-                let _ = DeleteObject(icon.hbmMask.into());
-                let _ = DeleteObject(icon.hbmColor.into());
-            }
-        }
-        self.hotspot = Some((cursor.0 as isize, p));
-        p
+        GetIconInfo(cursor.into(), &mut icon).ok()?;
+        let size_of_bitmap = |b: HBITMAP| {
+            let mut bm = BITMAP::default();
+            let n = GetObjectW(b.into(), size_of::<BITMAP>() as i32, Some((&raw mut bm).cast()));
+            (n != 0).then_some((bm.bmWidth, bm.bmHeight))
+        };
+        // Los punteros monocromos no tienen bitmap de color: su máscara apila las dos mitades.
+        let size = if icon.hbmColor.is_invalid() {
+            size_of_bitmap(icon.hbmMask).map(|(w, h)| (w, h / 2))
+        } else {
+            size_of_bitmap(icon.hbmColor)
+        };
+        let _ = DeleteObject(icon.hbmMask.into());
+        let _ = DeleteObject(icon.hbmColor.into());
+        let (w, h) = size.filter(|&(w, h)| w > 0 && h > 0 && w <= 512 && h <= 512)?;
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // de arriba abajo
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let dc = CreateCompatibleDC(None);
+        let Ok(bitmap) = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let _ = DeleteDC(dc);
+            return None;
+        };
+        let old = SelectObject(dc, bitmap.into());
+        let len = w as usize * h as usize * 4;
+        let draw = |background: u8| {
+            std::ptr::write_bytes(bits.cast::<u8>(), background, len);
+            let drawn = DrawIconEx(dc, 0, 0, cursor.into(), w, h, 0, None, DI_NORMAL).is_ok();
+            let _ = GdiFlush();
+            drawn.then(|| std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec())
+        };
+        let layers = draw(0).zip(draw(255));
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+        let (black, white) = layers?;
+        let sprite = CursorSprite::new(device, w as u32, h as u32, &black, &white).ok()?;
+        Some((sprite, (icon.xHotspot as i32, icon.yHotspot as i32)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_USAGE_STAGING,
-    };
-    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use clipmachine_capture::{create_nv12_texture, ColorAndScaleParams, ComputeProcessor, GpuContext, GpuFrameProcessor};
+    use clipmachine_core::{ColorConfig, StretchMode};
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
     /// Necesita GPU NVIDIA y un puntero visible; el cursor real se coloca en (300, 300).
@@ -124,8 +125,8 @@ mod tests {
     fn pointer_is_drawn_onto_the_frame() {
         let gpu = GpuContext::for_monitor(0).expect("gpu");
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: 1000,
-            Height: 1000,
+            Width: 640,
+            Height: 640,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -134,39 +135,37 @@ mod tests {
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
             ..Default::default()
         };
-        let zeros = vec![0u8; 1000 * 1000 * 4];
-        let init = windows::Win32::Graphics::Direct3D11::D3D11_SUBRESOURCE_DATA {
-            pSysMem: zeros.as_ptr().cast(),
-            SysMemPitch: 4000,
-            SysMemSlicePitch: 0,
-        };
+        // Fondo gris: se ven tanto las partes claras como las oscuras del puntero.
+        let grey = vec![128u8; 640 * 640 * 4];
+        let init = D3D11_SUBRESOURCE_DATA { pSysMem: grey.as_ptr().cast(), SysMemPitch: 2560, SysMemSlicePitch: 0 };
         let mut frame = None;
         unsafe { gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut frame)).unwrap() };
-        let frame = frame.unwrap();
         unsafe { SetCursorPos(300, 300).unwrap() };
-        let mut painter = CursorPainter::default();
-        let out = painter.paint(&gpu, &frame, (0, 0)).expect("el puntero debería dibujarse").clone();
+        let cursor = CursorPainter::default().sample(&gpu.device, (0, 0)).expect("el puntero debería dibujarse");
+
+        let dst = create_nv12_texture(&gpu.device, 640, 640).unwrap();
+        let mut processor = ComputeProcessor::new(&gpu).unwrap();
+        processor.set_cursor(Some((cursor.sprite, cursor.at.x, cursor.at.y)));
+        let params = ColorAndScaleParams { color: ColorConfig::default(), stretch: StretchMode::ForceFill, rotation: Default::default() };
+        processor.process_to_nv12(&frame.unwrap(), &dst, &params).unwrap();
 
         let mut sd = D3D11_TEXTURE2D_DESC::default();
-        unsafe { out.GetDesc(&mut sd) };
+        unsafe { dst.GetDesc(&mut sd) };
         sd.Usage = D3D11_USAGE_STAGING;
         sd.BindFlags = 0;
-        sd.MiscFlags = 0;
         sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         let mut staging = None;
         unsafe {
             gpu.device.CreateTexture2D(&sd, None, Some(&mut staging)).unwrap();
             let staging = staging.unwrap();
-            gpu.context.CopyResource(&staging, &out);
+            gpu.context.CopyResource(&staging, &dst);
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
-            let mut lit = 0;
-            for y in 290..340usize {
-                let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), 4000);
-                lit += row[290 * 4..340 * 4].chunks(4).filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0).count();
-            }
+            let luma = |x: usize, y: usize| *(map.pData as *const u8).add(y * map.RowPitch as usize + x);
+            let background = luma(10, 10);
+            let changed = (260..360).flat_map(|y| (260..360).map(move |x| (x, y))).filter(|&(x, y)| luma(x, y).abs_diff(background) > 8).count();
             gpu.context.Unmap(&staging, 0);
-            assert!(lit > 20, "solo {lit} píxeles dibujados cerca del puntero");
+            assert!(changed > 20, "solo {changed} píxeles distintos cerca del puntero");
         }
     }
 }

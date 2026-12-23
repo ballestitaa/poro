@@ -127,6 +127,31 @@ pub struct AacSink {
     /// Copia opcional del PCM (estéreo i16 a 48 kHz) para el reconocedor de voz.
     /// Si la cola está llena se descarta: el audio del clip nunca espera por la voz.
     tap: Option<rtrb::Producer<i16>>,
+    silence: SilenceSkip,
+}
+
+/// Frames en silencio seguidos que se codifican antes de dejar de hacerlo (~0,2 s): así el
+/// codificador no tiene sonido pendiente y su última salida ya es puro silencio.
+const SILENT_WARMUP: u32 = 10;
+
+/// Con la pista callada no hace falta codificar: cada frame sale como la última salida del
+/// codificador. La cola `meta` sigue en orden, así que al volver el sonido el retardo es el mismo.
+#[derive(Default)]
+struct SilenceSkip {
+    run: u32,
+    packet: Option<Arc<[u8]>>,
+}
+
+impl SilenceSkip {
+    /// El AU que sirve para este frame sin pasar por el codificador, si lo hay.
+    fn reuse(&mut self, silent: bool) -> Option<Arc<[u8]>> {
+        self.run = if silent { self.run.saturating_add(1) } else { 0 };
+        self.packet.clone().filter(|_| self.run > SILENT_WARMUP)
+    }
+
+    fn encoded(&mut self, au: &Arc<[u8]>) {
+        self.packet = (self.run >= SILENT_WARMUP).then(|| au.clone());
+    }
 }
 
 impl AacSink {
@@ -135,7 +160,18 @@ impl AacSink {
         stats: Arc<AudioStats>,
         tap: Option<rtrb::Producer<i16>>,
     ) -> Result<Self, AudioError> {
-        Ok(Self { encoder: AacEncoder::new()?, meta: VecDeque::new(), producer, stats, tap })
+        Ok(Self { encoder: AacEncoder::new()?, meta: VecDeque::new(), producer, stats, tap, silence: SilenceSkip::default() })
+    }
+
+    /// Publica un AU con los datos de la entrada más antigua pendiente.
+    fn publish(&mut self, payload: Arc<[u8]>) {
+        let Some((pts_us, silent)) = self.meta.pop_front() else { return };
+        let packet = EncodedAudioPacket { pts_us, sample_count: FRAME as u32, sample_rate: RATE as u32, silent, payload };
+        if self.producer.push(packet).is_ok() {
+            self.stats.packets.fetch_add(1, Relaxed);
+        } else {
+            self.stats.dropped_queue.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -156,6 +192,10 @@ impl FrameSink for AacSink {
             }
         }
         self.meta.push_back((pts_us, silent));
+        if let Some(au) = self.silence.reuse(silent) {
+            self.publish(au);
+            return;
+        }
         let outputs = match self.encoder.encode(pcm) {
             Ok(o) => o,
             Err(e) => {
@@ -165,19 +205,28 @@ impl FrameSink for AacSink {
             }
         };
         for au in outputs {
-            let Some((pts_us, silent)) = self.meta.pop_front() else { break };
-            let packet = EncodedAudioPacket {
-                pts_us,
-                sample_count: FRAME as u32,
-                sample_rate: RATE as u32,
-                silent,
-                payload: au.into(),
-            };
-            if self.producer.push(packet).is_ok() {
-                self.stats.packets.fetch_add(1, Relaxed);
-            } else {
-                self.stats.dropped_queue.fetch_add(1, Relaxed);
-            }
+            let au: Arc<[u8]> = au.into();
+            self.silence.encoded(&au);
+            self.publish(au);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_long_silence_skips_the_encoder() {
+        let mut s = SilenceSkip::default();
+        let au: Arc<[u8]> = vec![1u8].into();
+        for _ in 0..SILENT_WARMUP {
+            assert!(s.reuse(true).is_none());
+            s.encoded(&au);
+        }
+        assert!(s.reuse(true).is_some());
+        assert!(s.reuse(false).is_none(), "con sonido se vuelve a codificar");
+        s.encoded(&au);
+        assert!(s.reuse(true).is_none(), "tras el sonido hay que volver a calentar");
     }
 }

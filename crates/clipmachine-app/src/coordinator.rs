@@ -55,9 +55,9 @@ pub fn run(
         .expect("spawn");
 
     loop {
-        // Las colas aguantan 2-5 s: despertar 20 veces por segundo sobra. Un comando
-        // despierta de inmediato.
-        let command = commands.recv_timeout(Duration::from_millis(50));
+        // La cola de vídeo aguanta casi 1 s a 144 fps: despertar 5 veces por segundo sobra. Un
+        // comando despierta de inmediato.
+        let command = commands.recv_timeout(Duration::from_millis(200));
         while let Ok(packet) = packets.pop() {
             ring.push_video(packet);
         }

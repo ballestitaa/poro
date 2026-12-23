@@ -30,6 +30,8 @@ pub struct Capture {
     client: IAudioClient,
     capture: IAudioCaptureClient,
     event: HANDLE,
+    /// Loopback de un proceso: su búfer es muy corto y hay que leerlo en cada aviso.
+    per_process: bool,
 }
 
 fn flow_of(kind: TrackKind) -> EDataFlow {
@@ -166,27 +168,27 @@ impl Capture {
         let device = pick_device(kind, name)?;
         let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
         let loopback = if kind == TrackKind::System { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
-        Self::start(client, loopback)
+        Self::start(client, loopback, false)
     }
 
     pub fn process(pid: u32) -> Result<Self, AudioError> {
-        Self::start(activate_process_loopback(pid)?, AUDCLNT_STREAMFLAGS_LOOPBACK)
+        Self::start(activate_process_loopback(pid)?, AUDCLNT_STREAMFLAGS_LOOPBACK, true)
     }
 
-    fn start(client: IAudioClient, extra_flags: u32) -> Result<Self, AudioError> {
+    fn start(client: IAudioClient, extra_flags: u32, per_process: bool) -> Result<Self, AudioError> {
         unsafe {
             let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
                 | extra_flags;
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &format(), None)?;
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2_000_000, 0, &format(), None)?;
             let event = CreateEventW(None, false, false, PCWSTR::null())?;
             let capture = client.SetEventHandle(event).and_then(|()| client.GetService()).and_then(|c| {
                 client.Start()?;
                 Ok(c)
             });
             match capture {
-                Ok(capture) => Ok(Self { client, capture, event }),
+                Ok(capture) => Ok(Self { client, capture, event, per_process }),
                 Err(e) => {
                     let _ = CloseHandle(event);
                     Err(e.into())
@@ -195,9 +197,15 @@ impl Capture {
         }
     }
 
-    /// Espera datos hasta `ms`. `true` si hay datos que leer.
-    pub fn wait(&self, ms: u32) -> bool {
-        unsafe { WaitForSingleObject(self.event, ms) == WAIT_OBJECT_0 }
+    /// Espera hasta que toque volver a leer. Los dispositivos entregan un paquete cada 10 ms en
+    /// un búfer holgado: recogerlos de tres en tres despierta el hilo la tercera parte de veces
+    /// (cada uno conserva su instante QPC). Con un proceso así se perdería audio.
+    pub fn wait(&self) {
+        if self.per_process {
+            unsafe { WaitForSingleObject(self.event, 20) };
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
     }
 
     /// Lee todos los paquetes disponibles: `(QPC del primer frame, PCM estéreo)`.
@@ -276,7 +284,7 @@ mod probe {
         let (mut ps, mut pa) = (0i32, 0i32);
         let end = now_us() + 6_000_000;
         while now_us() < end {
-            sys.wait(20);
+            std::thread::sleep(std::time::Duration::from_millis(20));
             let _ = sys.drain(|_, pcm| ps = ps.max(pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0)));
             let _ = app.drain(|_, pcm| pa = pa.max(pcm.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0)));
         }

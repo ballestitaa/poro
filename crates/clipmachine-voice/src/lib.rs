@@ -10,6 +10,7 @@ mod bleed;
 pub mod custom;
 pub mod reading;
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
@@ -189,6 +190,11 @@ impl Detector {
         Ok(Self { features, classifier: Classifier::Onnx(wake) })
     }
 
+    /// Avanza el espectrograma y los embeddings sin clasificar (audio que se saltó en silencio).
+    fn catch_up(&mut self, chunk: &[f32]) -> Result<(), String> {
+        self.features.push(chunk)
+    }
+
     /// Vuelve al estado inicial, como al arrancar.
     pub fn reset(&mut self) {
         self.features.reset();
@@ -213,6 +219,38 @@ impl Detector {
             Classifier::Onnx(wake) => Ok(run(wake, [1, EMB_FRAMES, EMB_DIM, 0], &self.features.emb_buf)?[0]),
             Classifier::Linear(model) => Ok(model.predict(&self.features.emb_buf)),
         }
+    }
+}
+
+/// Nivel (RMS, escala i16) por debajo del cual un bloque es silencio; la mitad del mínimo que
+/// ya se exige a una toma o a una duda.
+const GATE_RMS: f32 = custom::MIN_VOICE_RMS / 2.0;
+/// Bloques que se siguen procesando tras el último con sonido (2 s).
+const GATE_HANGOVER: u32 = 25;
+/// Bloques que se guardan sin procesar mientras hay silencio: bastan para rellenar de cero el
+/// espectrograma y los 16 embeddings (2,4 s).
+const GATE_BACKLOG: usize = 30;
+
+/// Los modelos ONNX son lo que más CPU gasta: con el micro en silencio no se ejecutan. Al volver
+/// el sonido primero se procesa lo saltado, así el detector ve lo mismo que si no hubiera parado.
+#[derive(Default)]
+struct Gate {
+    quiet: u32,
+    skipped: VecDeque<Vec<f32>>,
+}
+
+impl Gate {
+    /// `true` si hay que ejecutar el detector con este bloque; si no, queda guardado.
+    fn open(&mut self, block: &[f32], force: bool) -> bool {
+        self.quiet = if force || custom::rms(block) >= GATE_RMS { 0 } else { self.quiet.saturating_add(1) };
+        if self.quiet <= GATE_HANGOVER {
+            return true;
+        }
+        if self.skipped.len() == GATE_BACKLOG {
+            self.skipped.pop_front();
+        }
+        self.skipped.push_back(block.to_vec());
+        false
     }
 }
 
@@ -383,6 +421,7 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
     let mut pending: Vec<f32> = Vec::with_capacity(CHUNK * 2);
     let (mut mic_mix, mut discord_mix) = (Downmix::default(), Downmix::default());
     let mut bleed = bleed::Bleed::default();
+    let mut gate = Gate::default();
     let mut reference: Vec<f32> = Vec::new();
     let mut reference_at = Instant::now();
     while !stop.load(Relaxed) {
@@ -403,10 +442,21 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
         while pending.len() >= CHUNK {
             let block: Vec<f32> = pending.drain(..CHUNK).collect();
             bleed.push_mic(&block);
-            match detector.feed(&block) {
+            // El medidor de los ajustes quiere ver la probabilidad también en silencio.
+            let monitoring = custom::monitor_active(paths);
+            if !gate.open(&block, monitoring) {
+                if save_doubts {
+                    recent.extend_from_slice(&block);
+                    let excess = recent.len().saturating_sub(custom::DOUBT_SAMPLES);
+                    recent.drain(..excess);
+                }
+                continue;
+            }
+            let result = gate.skipped.drain(..).try_for_each(|old| detector.catch_up(&old)).and_then(|()| detector.feed(&block));
+            match result {
                 Ok(prob) => {
                     // Con la ventana de ajustes abierta se publica la probabilidad, para el medidor.
-                    if custom::monitor_active(paths) {
+                    if monitoring {
                         custom::publish_level(paths, prob);
                     }
                     let limit = f32::from_bits(threshold.load(Relaxed));
@@ -488,6 +538,47 @@ mod tests {
         let mut factory = Trigger::default();
         assert!(!factory.update(0.99, t0, 0.65));
         assert!(!factory.update(0.99, t0, 0.65), "la frase de fábrica sigue pidiendo 3");
+    }
+
+    #[test]
+    fn gate_stops_on_silence_and_keeps_the_latest_blocks() {
+        let mut gate = Gate::default();
+        let (loud, quiet) = (vec![1000.0f32; CHUNK], vec![0.0f32; CHUNK]);
+        assert!(gate.open(&loud, false));
+        for _ in 0..GATE_HANGOVER {
+            assert!(gate.open(&quiet, false), "cola tras el sonido");
+        }
+        for _ in 0..100 {
+            assert!(!gate.open(&quiet, false));
+        }
+        assert_eq!(gate.skipped.len(), GATE_BACKLOG);
+        assert!(gate.open(&quiet, true), "con el medidor abierto no se para");
+    }
+
+    /// Con los modelos reales: saltarse el silencio no cambia ninguna probabilidad.
+    #[test]
+    #[ignore]
+    fn gated_detector_matches_the_continuous_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let paths = Paths { runtime_dll: root.join("vendor/runtime/onnxruntime.dll"), model_dir: root.join("wakeword"), data_dir: std::env::temp_dir().join("poro-gate") };
+        let (mut full, mut gated) = (Detector::new(&paths).unwrap(), Detector::new(&paths).unwrap());
+        let mut gate = Gate::default();
+        let mut compared = 0;
+        // Ráfagas de ruido con huecos más cortos y más largos que la reserva.
+        for i in 0..600usize {
+            let loud = if i < 300 { i % 50 < 12 } else { i % 150 < 12 };
+            let amp = if loud { 3000.0 } else { 5.0 };
+            let block: Vec<f32> = (0..CHUNK).map(|n| ((((n + i * CHUNK) * 7919) % 2001) as f32 / 1000.0 - 1.0) * amp).collect();
+            let reference = full.feed(&block).unwrap();
+            if gate.open(&block, false) {
+                gate.skipped.drain(..).for_each(|old| gated.catch_up(&old).unwrap());
+                let prob = gated.feed(&block).unwrap();
+                assert!((prob - reference).abs() < 1e-6, "bloque {i}: {prob} != {reference}");
+                assert_eq!(gated.window(), full.window(), "bloque {i}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 100 && compared < 600, "{compared}");
     }
 
     #[test]

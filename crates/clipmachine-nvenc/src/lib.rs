@@ -165,7 +165,9 @@ impl NvencEncoder {
 
     fn initialize(&mut self, cfg: &VideoEncoderConfig) -> Result<(), EncoderError> {
         let codec = nv::NV_ENC_CODEC_H264_GUID;
-        let preset = nv::NV_ENC_PRESET_P4_GUID;
+        // P2 en una sola pasada: el bitrate fija la calidad y el codificador trabaja mucho menos
+        // que con P4.
+        let preset = nv::NV_ENC_PRESET_P2_GUID;
         let tuning = nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_LOW_LATENCY;
 
         let mut preset_config: Box<nv::NV_ENC_PRESET_CONFIG> = Box::new(unsafe { std::mem::zeroed() });
@@ -180,6 +182,7 @@ impl NvencEncoder {
         c.profileGUID = nv::NV_ENC_H264_PROFILE_HIGH_GUID;
         c.frameIntervalP = 1; // sin B-frames: DTS == PTS
         c.rcParams.set_enableLookahead(0);
+        c.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
         // SAFETY: el codec es H.264, miembro activo de la unión.
         let h264 = unsafe { &mut c.encodeCodecConfig.h264Config };
         h264.set_repeatSPSPPS(1);

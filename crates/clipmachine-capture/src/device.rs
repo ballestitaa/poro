@@ -17,6 +17,34 @@ pub fn init_process_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Monitores que se pueden grabar, en el orden de `monitor` en la configuración: los de la GPU
+/// NVIDIA; sin ninguna (AMD o Intel), los de todas las tarjetas.
+fn outputs() -> Result<Vec<(IDXGIAdapter1, IDXGIOutput)>, GraphicsError> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+    let mut outputs = Vec::new();
+    for a in 0.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(a) }) else { break };
+        let nvidia = unsafe { adapter.GetDesc1()? }.VendorId == VENDOR_NVIDIA;
+        for o in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(o) }) else { break };
+            outputs.push((nvidia, adapter.clone(), output));
+        }
+    }
+    if outputs.iter().any(|(nvidia, ..)| *nvidia) {
+        outputs.retain(|(nvidia, ..)| *nvidia);
+    }
+    Ok(outputs.into_iter().map(|(_, adapter, output)| (adapter, output)).collect())
+}
+
+/// Ancho y alto en el escritorio de cada monitor grabable.
+pub fn list_monitors() -> Vec<(u32, u32)> {
+    let size = |(_, output): (IDXGIAdapter1, IDXGIOutput)| {
+        let r = unsafe { output.GetDesc() }.map(|d| d.DesktopCoordinates).unwrap_or_default();
+        ((r.right - r.left).unsigned_abs(), (r.bottom - r.top).unsigned_abs())
+    };
+    outputs().map(|all| all.into_iter().map(size).collect()).unwrap_or_default()
+}
+
 /// Device D3D11 creado sobre el adaptador dueño del monitor.
 pub struct GpuContext {
     pub device: ID3D11Device,
@@ -29,21 +57,8 @@ impl GpuContext {
     /// `monitor` cuenta los monitores conectados a la GPU NVIDIA; sin ninguna (AMD o Intel),
     /// cuenta los de todas las tarjetas.
     pub fn for_monitor(monitor: u32) -> Result<Self, GraphicsError> {
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
-        let mut outputs = Vec::new();
-        for a in 0.. {
-            let Ok(adapter) = (unsafe { factory.EnumAdapters1(a) }) else { break };
-            let nvidia = unsafe { adapter.GetDesc1()? }.VendorId == VENDOR_NVIDIA;
-            for o in 0.. {
-                let Ok(output) = (unsafe { adapter.EnumOutputs(o) }) else { break };
-                outputs.push((nvidia, adapter.clone(), output));
-            }
-        }
-        if outputs.iter().any(|(nvidia, ..)| *nvidia) {
-            outputs.retain(|(nvidia, ..)| *nvidia);
-        }
-        match outputs.into_iter().nth(monitor as usize) {
-            Some((_, adapter, output)) => Self::create(adapter, output),
+        match outputs()?.into_iter().nth(monitor as usize) {
+            Some((adapter, output)) => Self::create(adapter, output),
             None => Err(GraphicsError::NoOutput(monitor)),
         }
     }

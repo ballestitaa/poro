@@ -95,6 +95,8 @@ struct App {
     new_device: Option<String>,
     mics: Vec<String>,
     outputs: Vec<String>,
+    /// Tamaño de cada monitor conectado, en el orden de `monitor` en la configuración.
+    monitors: Vec<(u32, u32)>,
     error: Option<String>,
 }
 
@@ -138,6 +140,7 @@ impl App {
             new_device: None,
             mics: clipmachine_audio::list_devices(TrackKind::Microphone),
             outputs: clipmachine_audio::list_devices(TrackKind::System),
+            monitors: clipmachine_capture::list_monitors(),
             error: None,
         }
     }
@@ -500,7 +503,10 @@ impl eframe::App for App {
                             .map_or("Personalizada", |r| r.0);
                         egui::ComboBox::from_id_salt("res").selected_text(current).width(220.0).show_ui(ui, |ui| {
                             for (name, w, h) in RESOLUTIONS {
-                                ui.selectable_value(&mut (self.cfg.video.width, self.cfg.video.height), (w, h), name);
+                                let selected = (self.cfg.video.width, self.cfg.video.height) == (w, h);
+                                if ui.selectable_label(selected, name).clicked() {
+                                    (self.cfg.video.width, self.cfg.video.height) = (w, h);
+                                }
                             }
                         });
                     });
@@ -518,9 +524,14 @@ impl eframe::App for App {
                     quality_cards(ui, &mut self.cfg.video.bitrate_bps);
                     ui.add_space(8.0);
                     row(ui, "Monitor", |ui| {
-                        egui::ComboBox::from_id_salt("mon").selected_text(format!("Monitor {}", self.cfg.monitor + 1)).width(220.0).show_ui(ui, |ui| {
-                            for m in 0..4 {
-                                ui.selectable_value(&mut self.cfg.monitor, m, format!("Monitor {}", m + 1));
+                        let monitors = &self.monitors;
+                        let name = |m: u32| match monitors.get(m as usize) {
+                            Some((w, h)) => format!("Monitor {} ({w}×{h})", m + 1),
+                            None => format!("Monitor {} (no conectado)", m + 1),
+                        };
+                        egui::ComboBox::from_id_salt("mon").selected_text(name(self.cfg.monitor)).width(220.0).show_ui(ui, |ui| {
+                            for m in 0..monitors.len() as u32 {
+                                ui.selectable_value(&mut self.cfg.monitor, m, name(m));
                             }
                         });
                     });
@@ -709,6 +720,8 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result {
     clipmachine_core::set_app_id();
+    // Para leer los monitores en píxeles reales.
+    clipmachine_capture::init_process_dpi_awareness();
     let path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| "config.toml".into());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

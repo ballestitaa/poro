@@ -88,22 +88,25 @@ struct Open {
     capture: wasapi::Capture,
     /// Id del dispositivo (System/Microphone) o PID (Process).
     id: Result<String, u32>,
+    /// Juego en marcha al abrir: decide qué proceso de la aplicación se captura.
+    game: Option<u32>,
 }
 
 fn open(cfg: &TrackConfig, game: &mut GameWatcher) -> Result<Open, AudioError> {
     match cfg.kind {
         TrackKind::System | TrackKind::Microphone => {
             let id = wasapi::device_id(cfg.kind, cfg.device.as_deref()).ok_or_else(|| AudioError::Other("sin dispositivo".into()))?;
-            Ok(Open { capture: wasapi::Capture::endpoint(cfg.kind, cfg.device.as_deref())?, id: Ok(id) })
+            Ok(Open { capture: wasapi::Capture::endpoint(cfg.kind, cfg.device.as_deref())?, id: Ok(id), game: None })
         }
         TrackKind::Process => {
             let exe = cfg.process.as_deref().unwrap_or_default();
-            let pid = find_track_root(exe, game.poll(), wasapi::session_pids).ok_or_else(|| AudioError::Other(format!("{exe} no está abierto")))?;
-            Ok(Open { capture: wasapi::Capture::process(pid)?, id: Err(pid) })
+            let running = game.poll();
+            let pid = find_track_root(exe, running, wasapi::session_pids).ok_or_else(|| AudioError::Other(format!("{exe} no está abierto")))?;
+            Ok(Open { capture: wasapi::Capture::process(pid)?, id: Err(pid), game: running })
         }
         TrackKind::Game => {
             let pid = game.poll().ok_or_else(|| AudioError::Other("no hay ningún juego en marcha".into()))?;
-            Ok(Open { capture: wasapi::Capture::process(pid)?, id: Err(pid) })
+            Ok(Open { capture: wasapi::Capture::process(pid)?, id: Err(pid), game: Some(pid) })
         }
     }
 }
@@ -112,7 +115,13 @@ fn changed(cfg: &TrackConfig, open: &Open, game: &mut GameWatcher) -> bool {
     match &open.id {
         Ok(id) => wasapi::device_id(cfg.kind, cfg.device.as_deref()).as_ref() != Some(id),
         Err(pid) if cfg.kind == TrackKind::Game => game.poll() != Some(*pid),
-        Err(pid) => find_track_root(cfg.process.as_deref().unwrap_or_default(), game.poll(), wasapi::session_pids) != Some(*pid),
+        // Mientras el proceso siga vivo y el juego sea el mismo no hace falta recorrer la lista
+        // de procesos, que es lo caro.
+        Err(pid) => {
+            let running = game.poll();
+            (running != open.game || !process::alive(*pid))
+                && find_track_root(cfg.process.as_deref().unwrap_or_default(), running, wasapi::session_pids) != Some(*pid)
+        }
     }
 }
 
@@ -136,6 +145,7 @@ fn run(
         CoUninitialize();
     }
 }
+
 
 /// Limitador suave: lineal hasta 0,6 de escala completa y curva tanh por encima,
 /// para que subir la ganancia no recorte de golpe.
@@ -231,7 +241,7 @@ fn pump(
         }
         match &mut source {
             Some(o) => {
-                o.capture.wait(20);
+                o.capture.wait();
                 let drained = o.capture.drain(|ts, pcm| {
                     let auto = agc.as_mut().map_or(1.0, |a| a.gain_for(pcm));
                     let total = gain * auto;
@@ -250,7 +260,7 @@ fn pump(
                 }
                 next_check = if now >= next_check { now + 2_000_000 } else { next_check };
             }
-            None => thread::sleep(Duration::from_millis(20)),
+            None => thread::sleep(Duration::from_millis(30)),
         }
         timeline.fill_silence_until(now_us());
 

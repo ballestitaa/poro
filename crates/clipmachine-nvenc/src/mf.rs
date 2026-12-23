@@ -150,6 +150,8 @@ impl MfEncoder {
             set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(cfg.fps)); // IDR cada segundo
             set(&CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32)); // DTS == PTS
             set(&CODECAPI_AVLowLatencyMode, VARIANT::from(true));
+            // 0 = lo más rápido, 100 = máxima calidad: el bitrate ya fija la calidad.
+            set(&CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(33u32));
 
             // En los codificadores, la salida se fija antes que la entrada.
             let output = video_type(MFVideoFormat_H264, cfg)?;

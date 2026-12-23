@@ -344,3 +344,16 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - Con una frase propia, 2 lecturas seguidas (160 ms) de 0,9 o más ya disparan; el resto sigue pidiendo 3 (240 ms). La frase de fábrica no cambia.
 - `poro.log` anota «la frase superó el umbral pero duró poco» cuando una racha se queda corta.
 - **Sin verificar**: que esto sea lo que le pasaba a la frase «rubén clipea eso» (no hay log del fallo) y si suben los falsos positivos.
+
+## 2.6.4: menos gráfica y procesador al grabar, y ajustes de vídeo
+
+- **Issue #1** (ajustes): la resolución no cambiaba (el desplegable escribía en una copia) y el monitor ofrecía siempre 4. Ahora se listan los monitores conectados con su tamaño (`clipmachine_capture::list_monitors`, mismo orden que `monitor`).
+- **Codificador**: NVENC pasa de P4 a P2 en una sola pasada. Con `ffmpeg h264_nvenc` y los mismos ajustes la diferencia es de 0,05 dB de PSNR. En Media Foundation (AMD/Intel) se pide `CODECAPI_AVEncCommonQualityVsSpeed = 33`.
+- **Puntero**: ya no se copia el frame entero ni se usa GDI en cada tick. Cada forma se dibuja una vez (sobre negro y sobre blanco) y el shader la compone (`CursorSprite`).
+- **Shader**: variante `PLAIN` sin aritmética de color cuando no hay ajustes, LUT ni HDR.
+- **Pantalla quieta**: si no cambian ni el escritorio ni el puntero se recodifica la superficie anterior sin pasar por el shader.
+- **Audio**: con una pista callada no se llama al codificador AAC (se repite su último paquete de silencio). Micrófono y sistema se leen cada 30 ms; las pistas por proceso siguen leyéndose en cada aviso (con 20 ms o más perdían audio). No se recorre la lista de procesos mientras el capturado siga vivo.
+- **Voz**: con el micro en silencio (RMS < 50) no se ejecutan los modelos; al volver el sonido primero se procesa lo saltado. La prueba ignorada `gated_detector_matches_the_continuous_one` comprueba que las probabilidades son idénticas.
+- **Otros**: el coordinador despierta cada 200 ms (antes 50) y la memoria se recorta cada minuto (antes cada 15 s).
+- **Medido** (RTX 4060, escritorio 1920x1440 a 30 fps, 4 pistas, con el binario `clipmachine`, sin voz): codificador de vídeo del 7,4 % al 4,6 %, 3D del 0,4 % al 0,23 %, CPU por hilos de un 11,5 % a un 4,9 % de un núcleo.
+- **Sin verificar**: el ahorro y la detección de la voz dentro de la bandeja con el micro real, el puntero en un clip mirado a ojo (hay una prueba con GPU), AMD/Intel y un juego real.

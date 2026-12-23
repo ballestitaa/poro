@@ -4,7 +4,7 @@ cbuffer Params : register(b0) {
     float2 contentMin;   // rectángulo de imagen dentro del lienzo, en píxeles
     float2 contentSize;
     uint rotation;       // DXGI_MODE_ROTATION
-    uint flags;          // 1 = HDR scRGB, 2 = LUT activa
+    uint flags;          // 1 = HDR scRGB, 2 = LUT activa, 4 = puntero
     float vibrance;
     float saturation;
     float invGamma;
@@ -15,10 +15,16 @@ cbuffer Params : register(b0) {
     float pad0;
     float3 lutMin; float pad1;
     float3 lutMax; float pad2;
+    float2 srcSize;      // escritorio capturado en píxeles, ya orientado
+    float2 cursorPos;    // esquina del puntero en ese escritorio
+    float2 cursorSize; float2 pad3;
 };
+// PLAIN: variante sin ningún ajuste de color (lo habitual), que se ahorra toda esa aritmética.
 
 Texture2D<float4> Source : register(t0);
 Texture3D<float4> Lut : register(t1);
+// El puntero pintado sobre negro (capa 0) y sobre blanco (capa 1).
+Texture2DArray<float4> Cursor : register(t2);
 SamplerState LinearClamp : register(s0);
 RWTexture2D<float> LumaOut : register(u0);
 RWTexture2D<float2> ChromaOut : register(u1);
@@ -33,11 +39,24 @@ float3 shade(float2 pixel) {
     float2 uv = (pixel - contentMin) / contentSize;
     if (any(uv < 0.0) || any(uv >= 1.0)) return 0.0;
     // La superficie de DDA llega sin rotar.
-    if (rotation == 2)      uv = float2(uv.y, 1.0 - uv.x);
-    else if (rotation == 3) uv = 1.0 - uv;
-    else if (rotation == 4) uv = float2(1.0 - uv.y, uv.x);
+    float2 suv = uv;
+    if (rotation == 2)      suv = float2(uv.y, 1.0 - uv.x);
+    else if (rotation == 3) suv = 1.0 - uv;
+    else if (rotation == 4) suv = float2(1.0 - uv.y, uv.x);
 
-    float3 c = Source.SampleLevel(LinearClamp, uv, 0).rgb;
+    float3 c = Source.SampleLevel(LinearClamp, suv, 0).rgb;
+    if (flags & 4) {
+        float2 p = uv * srcSize - cursorPos;
+        if (all(p >= 0.0) && all(p < cursorSize)) {
+            // Con las dos capas salen igual la transparencia y los punteros que invierten el fondo.
+            float3 black = Cursor.SampleLevel(LinearClamp, float3(p / cursorSize, 0), 0).rgb;
+            float3 white = Cursor.SampleLevel(LinearClamp, float3(p / cursorSize, 1), 0).rgb;
+            c = saturate(black + c * (white - black));
+        }
+    }
+#ifdef PLAIN
+    return c;
+#else
     if (flags & 1) {
         c = max(c * hdrScale, 0.0);
         // Identidad hasta 0.8; por encima comprime las luces hacia 1.
@@ -56,6 +75,7 @@ float3 shade(float2 pixel) {
         c = saturate(Lut.SampleLevel(LinearClamp, t * ((lutSize - 1.0) / lutSize) + 0.5 / lutSize, 0).rgb);
     }
     return c;
+#endif
 }
 
 [numthreads(8, 8, 1)]

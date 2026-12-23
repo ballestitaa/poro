@@ -17,8 +17,8 @@ use windows::Win32::Graphics::Dxgi::{
 
 pub use cube::CubeLut;
 pub use dda::DxgiCapture;
-pub use device::{init_process_dpi_awareness, GpuContext};
-pub use processor::{create_nv12_texture, ComputeProcessor};
+pub use device::{init_process_dpi_awareness, list_monitors, GpuContext};
+pub use processor::{create_nv12_texture, ComputeProcessor, CursorSprite};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GraphicsError {

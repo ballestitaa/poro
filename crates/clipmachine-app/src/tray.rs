@@ -68,14 +68,14 @@ struct App {
     trigger_window: std::sync::Arc<std::sync::Mutex<Option<Vec<f32>>>>,
 }
 
-/// Hilo que cada 15 s devuelve a Windows las páginas que el proceso no está usando (buffer de
+/// Hilo que cada minuto devuelve a Windows las páginas que el proceso no está usando (buffer de
 /// vídeo ya codificado, memoria de los controladores). La memoria que muestra el Administrador
 /// de tareas baja mucho y las páginas vuelven solas si se necesitan (por ejemplo al guardar).
 fn spawn_memory_trim() {
     use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
     use windows::Win32::System::Threading::GetCurrentProcess;
     let _ = std::thread::Builder::new().name("mem-trim".into()).spawn(|| loop {
-        std::thread::sleep(std::time::Duration::from_secs(15));
+        std::thread::sleep(std::time::Duration::from_secs(60));
         unsafe {
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }
