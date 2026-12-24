@@ -208,6 +208,11 @@ impl ComputeProcessor {
         self.cursor = cursor;
     }
 
+    /// Suelta la última superficie de origen (hay que hacerlo antes de recrear la duplicación).
+    pub fn forget_source(&mut self) {
+        self.source = None;
+    }
+
     pub fn set_lut(&mut self, lut: &CubeLut) -> Result<(), GraphicsError> {
         let n = lut.size;
         let desc = D3D11_TEXTURE3D_DESC {

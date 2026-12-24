@@ -1,5 +1,8 @@
 //! Localiza el proceso raíz de un ejecutable (el Application Loopback incluye su árbol).
 
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
@@ -17,7 +20,25 @@ fn normalize(exe: &str) -> String {
     if e.ends_with(".exe") { e } else { format!("{e}.exe") }
 }
 
-fn processes() -> Vec<(u32, u32, String)> {
+/// (PID, PID del padre, ejecutable en minúsculas)
+type Process = (u32, u32, String);
+
+/// La lista de procesos, compartida durante medio segundo: las pistas que esperan a su aplicación
+/// la piden todas a la vez, cada 2 s, y recorrerla es lo más caro que hacen.
+fn processes() -> Arc<Vec<Process>> {
+    static CACHE: Mutex<Option<(Instant, Arc<Vec<Process>>)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    match &*cache {
+        Some((at, list)) if at.elapsed() < Duration::from_millis(500) => list.clone(),
+        _ => {
+            let list = Arc::new(list_processes());
+            *cache = Some((Instant::now(), list.clone()));
+            list
+        }
+    }
+}
+
+fn list_processes() -> Vec<Process> {
     let mut out = Vec::new();
     unsafe {
         let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };

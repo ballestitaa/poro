@@ -41,6 +41,14 @@ const COOLDOWN: Duration = Duration::from_secs(4);
 const REJECT_COOLDOWN: Duration = Duration::from_millis(1500);
 /// Sin audio de Discord durante este tiempo se olvida lo que había.
 const REFERENCE_STALE: Duration = Duration::from_secs(1);
+/// Cada cuánto se mira en disco si la ventana de ajustes está pidiendo el medidor.
+const MONITOR_CHECK: Duration = Duration::from_millis(500);
+
+/// Cuánto dormir hasta que pueda haber otro bloque de 80 ms, con `have` muestras ya recogidas.
+/// El micro entrega cada 30 ms: nunca menos de 10 ms, para no girar en vacío si se retrasa.
+fn wait_for_block(have: usize) -> Duration {
+    Duration::from_millis((CHUNK.saturating_sub(have) as u64 / 16).max(10))
+}
 
 /// Dónde están `onnxruntime.dll`, los tres modelos y la frase personalizada.
 #[derive(Clone)]
@@ -424,6 +432,7 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
     let mut gate = Gate::default();
     let mut reference: Vec<f32> = Vec::new();
     let mut reference_at = Instant::now();
+    let (mut monitoring, mut monitor_at) = (false, None::<Instant>);
     while !stop.load(Relaxed) {
         // Discord se lee antes que el micro: la fuga llega al micro después.
         if let Some(discord) = &mut discord {
@@ -435,15 +444,18 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
                 bleed.clear_reference();
             }
         }
-        if !mic_mix.drain(&mut tap, &mut pending) {
-            thread::sleep(Duration::from_millis(25));
+        mic_mix.drain(&mut tap, &mut pending);
+        if pending.len() < CHUNK {
+            thread::sleep(wait_for_block(pending.len()));
             continue;
         }
         while pending.len() >= CHUNK {
             let block: Vec<f32> = pending.drain(..CHUNK).collect();
             bleed.push_mic(&block);
             // El medidor de los ajustes quiere ver la probabilidad también en silencio.
-            let monitoring = custom::monitor_active(paths);
+            if monitor_at.is_none_or(|t| t.elapsed() >= MONITOR_CHECK) {
+                (monitoring, monitor_at) = (custom::monitor_active(paths), Some(Instant::now()));
+            }
             if !gate.open(&block, monitoring) {
                 if save_doubts {
                     recent.extend_from_slice(&block);
@@ -461,8 +473,9 @@ fn listen(paths: &Paths, mut tap: rtrb::Consumer<i16>, mut discord: Option<rtrb:
                     }
                     let limit = f32::from_bits(threshold.load(Relaxed));
                     let now = Instant::now();
-                    let training = custom::is_training(paths);
                     let fired = trigger.update(prob, now, limit);
+                    // Mira un archivo: solo hace falta si va a cambiar algo (disparo o duda).
+                    let training = (fired || prob >= custom::DOUBT_MIN_PROB) && custom::is_training(paths);
                     if let Some(frames) = trigger.take_missed() {
                         tracing::info!("voz: la frase superó el umbral pero duró poco ({frames} lecturas)");
                     }
@@ -553,6 +566,13 @@ mod tests {
         }
         assert_eq!(gate.skipped.len(), GATE_BACKLOG);
         assert!(gate.open(&quiet, true), "con el medidor abierto no se para");
+    }
+
+    #[test]
+    fn sleeps_until_the_next_block_can_be_ready() {
+        assert_eq!(wait_for_block(0), Duration::from_millis(80));
+        assert_eq!(wait_for_block(CHUNK - 480), Duration::from_millis(30));
+        assert_eq!(wait_for_block(CHUNK - 1), Duration::from_millis(10));
     }
 
     /// Con los modelos reales: saltarse el silencio no cambia ninguna probabilidad.

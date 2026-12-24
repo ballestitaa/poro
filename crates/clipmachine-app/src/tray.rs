@@ -282,7 +282,9 @@ impl App {
             }
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_VOICE, WPARAM(0), LPARAM(0));
         });
-        match Recorder::start_with_voice(self.config.clone(), Some(on_voice)) {
+        // La bandeja solo guarda clips de `clip_seconds`: conservar más es memoria que nadie lee.
+        let config = Config { buffer_seconds: self.config.clip_seconds, ..self.config.clone() };
+        match Recorder::start_with_voice(config, Some(on_voice)) {
             Ok(r) => self.recorder = Some(r),
             Err(e) => {
                 self.recorder = None;

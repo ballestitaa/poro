@@ -132,6 +132,28 @@ fn nvenc_emits_idr_every_second_and_accepts_reconfigure() {
     assert!(enc.wait_bitstream(2000).unwrap().unwrap().is_idr);
 }
 
+/// Con la pantalla quieta se reenvía la misma superficie aunque el envío anterior siga en vuelo.
+#[test]
+fn nvenc_encodes_the_same_surface_several_times_in_flight() {
+    let gpu = gpu();
+    let cfg = VideoEncoderConfig { width: W, height: H, fps: 30, bitrate_bps: 4_000_000 };
+    let pool: Vec<_> = (0..4).map(|_| create_nv12_texture(&gpu.device, W, H).unwrap()).collect();
+    let mut enc = NvencEncoder::new(&gpu.device, &cfg).unwrap();
+    enc.register_input_pool(&pool).unwrap();
+    for round in 0..5u64 {
+        for i in 0..4 {
+            assert!(enc.can_submit());
+            enc.submit_frame(2, (round * 4 + i) * 33_333, false).unwrap();
+        }
+        assert!(!enc.can_submit() && !enc.is_idle(2) && enc.is_idle(1));
+        for i in 0..4 {
+            assert!(!enc.is_idle(2));
+            assert_eq!(enc.wait_bitstream(2000).unwrap().expect("bitstream").pts_us, (round * 4 + i) * 33_333);
+        }
+        assert!(enc.is_idle(2));
+    }
+}
+
 /// El camino de AMD e Intel. Aquí corre sobre el codificador de Media Foundation de la tarjeta
 /// que haya en la máquina.
 #[test]
@@ -147,7 +169,7 @@ fn media_foundation_encodes_h264_with_an_idr_every_second() {
     while out.len() < 75 {
         out.extend(enc.poll_bitstream().unwrap());
         let slot = sent as usize % 4;
-        if sent < 75 && enc.free_slot(slot) {
+        if sent < 75 && enc.can_submit() && enc.is_idle(slot) {
             enc.submit_frame(slot, sent * 33_333, sent == 0).unwrap();
             sent += 1;
         }
@@ -160,6 +182,61 @@ fn media_foundation_encodes_h264_with_an_idr_every_second() {
     let first = &out[0].payload;
     assert!(first.windows(4).any(|x| x[..3] == [0, 0, 1] && x[3] & 0x1f == 7), "falta el SPS");
     assert!(first.windows(4).any(|x| x[..3] == [0, 0, 1] && x[3] & 0x1f == 8), "falta el PPS");
+}
+
+/// Cuando solo se mueve el puntero, la duplicación entrega también la imagen del escritorio, igual
+/// que la anterior. El grabador depende de ello para no guardar una copia de cada frame. Mueve el
+/// puntero real un píxel de ida y vuelta.
+#[test]
+#[ignore]
+fn pointer_only_frames_carry_the_same_image() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    init_process_dpi_awareness();
+    let gpu = gpu();
+    let mut capture = DxgiCapture::new(&gpu).unwrap();
+    let mut staging: Option<ID3D11Texture2D> = None;
+    let mut hash = |texture: &ID3D11Texture2D| unsafe {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        (desc.Usage, desc.BindFlags, desc.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        if staging.is_none() {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+        }
+        let staging = staging.as_ref().unwrap();
+        gpu.context.CopyResource(staging, texture);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map)).unwrap();
+        let mut h = 0u64;
+        for y in 0..desc.Height as usize {
+            let row = std::slice::from_raw_parts((map.pData as *const u8).add(y * map.RowPitch as usize), desc.Width as usize * 4);
+            for w in row.as_chunks::<8>().0 {
+                h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0x0100_0000_01b3).rotate_left(5);
+            }
+        }
+        gpu.context.Unmap(staging, 0);
+        h
+    };
+    let (mut last, mut same, mut different) = (None, 0, 0);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut step = 1;
+    while std::time::Instant::now() < end {
+        let mut p = Default::default();
+        unsafe {
+            GetCursorPos(&mut p).unwrap();
+            let _ = SetCursorPos(p.x + step, p.y);
+        }
+        step = -step;
+        let Some(frame) = capture.acquire_frame(20).unwrap() else { continue };
+        let h = hash(&frame.texture);
+        if !frame.image_changed {
+            if last == Some(h) { same += 1 } else { different += 1 }
+        }
+        last = Some(h);
+        capture.release_frame().unwrap();
+    }
+    println!("solo puntero: {same} iguales, {different} distintas");
+    assert!(same > 0 && different == 0);
 }
 
 #[test]

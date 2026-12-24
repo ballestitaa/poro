@@ -12,7 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use clipmachine_core::{now_us, EncodedAudioPacket, MmcssBoost, TrackConfig, TrackKind};
-use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
+use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_LITE, MF_VERSION};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
 
@@ -133,7 +133,7 @@ fn run(
     tap: Option<rtrb::Producer<i16>>,
 ) {
     unsafe {
-        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() || MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() || MFStartup(MF_VERSION, MFSTARTUP_LITE).is_err() {
             tracing::error!("pista '{}': COM/MF no disponible", cfg.name);
             return;
         }
@@ -187,10 +187,17 @@ impl Agc {
         } else {
             // En silencio la ganancia vuelve a 1 para no amplificar el ruido de fondo.
             self.gain += (1.0 - self.gain) * 0.2;
+            // Justo 1: así el silencio no pasa muestra a muestra por el limitador.
+            if self.gain < 1.0001 {
+                self.gain = 1.0;
+            }
         }
         self.gain
     }
 }
+
+/// Cada cuánto avanza una pista sin fuente. También es lo que puede tardar en detenerse.
+const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 fn pump(
     cfg: &TrackConfig,
@@ -260,7 +267,8 @@ fn pump(
                 }
                 next_check = if now >= next_check { now + 2_000_000 } else { next_check };
             }
-            None => thread::sleep(Duration::from_millis(30)),
+            // Aplicación cerrada: solo hay que ir rellenando de silencio.
+            None => thread::sleep(IDLE_WAIT),
         }
         timeline.fill_silence_until(now_us());
 

@@ -449,13 +449,9 @@ impl eframe::App for App {
                     row(ui, "Duración del clip", |ui| {
                         ui.add(egui::Slider::new(&mut self.cfg.clip_seconds, 5..=180).suffix(" s"));
                     });
-                    row(ui, "Memoria de grabación", |ui| {
-                        ui.add(egui::Slider::new(&mut self.cfg.buffer_seconds, 15..=600).suffix(" s"));
-                    });
-                    if self.cfg.buffer_seconds < self.cfg.clip_seconds {
-                        self.cfg.buffer_seconds = self.cfg.clip_seconds;
-                    }
-                    let mb = u64::from(self.cfg.buffer_seconds) * u64::from(self.cfg.video.bitrate_bps) / 8 / 1_000_000;
+                    // Poro conserva justo lo que dura un clip; la configuración exige que quepa.
+                    self.cfg.buffer_seconds = self.cfg.buffer_seconds.max(self.cfg.clip_seconds);
+                    let mb = u64::from(self.cfg.clip_seconds + 2) * u64::from(self.cfg.video.bitrate_bps) / 8 / 1_000_000;
                     ui.label(RichText::new(format!("Ocupa unos {mb} MB de RAM mientras graba")).size(12.0).color(MUTED));
                     row(ui, "Atajo para guardar", |ui| {
                         let label = if self.capturing_key { "Pulsa la combinación… (Esc cancela)".to_string() } else { self.cfg.hotkey.clone() };

@@ -48,7 +48,8 @@ pub struct Mp4Muxer;
 
 struct Video<'a> {
     snap: &'a ClipSnapshot,
-    samples: &'a [Vec<u8>],
+    /// Bytes de cada frame ya en formato MP4 (longitud + NAL).
+    sizes: &'a [u32],
     deltas: &'a [u32],
     sps: &'a [u8],
     pps: &'a [u8],
@@ -68,18 +69,17 @@ impl ClipMuxer for Mp4Muxer {
         }
         let mut sps = None;
         let mut pps = None;
-        let mut samples = Vec::with_capacity(snap.video.len());
+        // Los NAL se escriben directamente desde los paquetes del búfer: copiarlos antes duplicaría
+        // el clip en memoria justo al guardarlo.
+        let mut samples: Vec<Vec<&[u8]>> = Vec::with_capacity(snap.video.len());
         for packet in &snap.video {
-            let mut sample = Vec::with_capacity(packet.payload.len() + 8);
+            let mut sample = Vec::with_capacity(1);
             for nal in nal_units(&packet.payload) {
                 match nal[0] & 0x1f {
                     7 => sps = sps.or(Some(nal.to_vec())),
                     8 => pps = pps.or(Some(nal.to_vec())),
                     9 => {} // AUD
-                    _ => {
-                        sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                        sample.extend_from_slice(nal);
-                    }
+                    _ => sample.push(nal),
                 }
             }
             samples.push(sample);
@@ -109,7 +109,8 @@ impl ClipMuxer for Mp4Muxer {
             })
             .collect();
 
-        let video_len: u64 = samples.iter().map(|s| s.len() as u64).sum();
+        let sizes: Vec<u32> = samples.iter().map(|s| s.iter().map(|nal| nal.len() as u32 + 4).sum()).collect();
+        let video_len: u64 = sizes.iter().map(|&s| u64::from(s)).sum();
         let audio_lens: Vec<u64> =
             audio.iter().map(|t| t.packets.iter().map(|p| p.payload.len() as u64).sum()).collect();
         let data_len = video_len + audio_lens.iter().sum::<u64>();
@@ -117,7 +118,7 @@ impl ClipMuxer for Mp4Muxer {
             return Err(MuxError::TooLarge);
         }
 
-        let video = Video { snap: &snap, samples: &samples, deltas: &deltas, sps: &sps, pps: &pps };
+        let video = Video { snap: &snap, sizes: &sizes, deltas: &deltas, sps: &sps, pps: &pps };
         let ftyp = boxed(b"ftyp", &[b"isom".as_slice(), &512u32.to_be_bytes(), b"isomiso2avc1mp41"].concat());
         // moov antes de mdat (faststart): su tamaño no depende de los offsets.
         let build = |first: u32| {
@@ -142,8 +143,9 @@ impl ClipMuxer for Mp4Muxer {
             w.write_all(&moov)?;
             w.write_all(&(data_len as u32 + 8).to_be_bytes())?;
             w.write_all(b"mdat")?;
-            for s in &samples {
-                w.write_all(s)?;
+            for nal in samples.iter().flatten() {
+                w.write_all(&(nal.len() as u32).to_be_bytes())?;
+                w.write_all(nal)?;
             }
             for t in &audio {
                 for p in t.packets {
@@ -171,12 +173,15 @@ impl ClipMuxer for Mp4Muxer {
 fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
+    // El tercer byte decide cuánto se puede avanzar: casi siempre, los tres de golpe.
     while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            starts.push(i + 3);
-            i += 3;
-        } else {
-            i += 1;
+        match data[i + 2] {
+            0 => i += 1,
+            1 if data[i] == 0 && data[i + 1] == 0 => {
+                starts.push(i + 3);
+                i += 3;
+            }
+            _ => i += 3,
         }
     }
     (0..starts.len()).filter_map(move |k| {
@@ -294,9 +299,9 @@ fn video_trak(v: &Video, data_offset: u32) -> Vec<u8> {
     stts.extend(runs.iter().flat_map(|&(n, d)| u32s(&[n, d])));
 
     let sync: Vec<u32> = (1u32..).zip(&v.snap.video).filter(|(_, p)| p.is_idr).map(|(i, _)| i).collect();
-    let count = v.samples.len() as u32;
+    let count = v.sizes.len() as u32;
     let mut stsz = u32s(&[0, count]);
-    stsz.extend(v.samples.iter().flat_map(|s| (s.len() as u32).to_be_bytes()));
+    stsz.extend(u32s(v.sizes));
 
     let stbl = [
         full(b"stsd", 0, &[u32s(&[1]), boxed(b"avc1", &avc1)].concat()),
@@ -383,6 +388,35 @@ mod tests {
         let au = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3, 4];
         let nals: Vec<_> = nal_units(&au).collect();
         assert_eq!(nals, [&[0x67, 1][..], &[0x68, 2], &[0x65, 3, 4]]);
+    }
+
+    #[test]
+    fn finds_start_codes_at_any_offset() {
+        // Contra la búsqueda byte a byte, con datos llenos de ceros y unos.
+        let mut seed = 7u32;
+        for len in 0..400usize {
+            let data: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    [0, 0, 0, 1, 1, 9][(seed >> 16) as usize % 6]
+                })
+                .collect();
+            let (mut starts, mut i) = (Vec::new(), 0);
+            while i + 3 <= data.len() {
+                if data[i..i + 3] == [0, 0, 1] {
+                    starts.push(i + 3);
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            let expected: Vec<&[u8]> = (0..starts.len())
+                .map(|k| &data[starts[k]..starts.get(k + 1).map_or(data.len(), |s| s - 3)])
+                .map(|nal| &nal[..nal.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1)])
+                .filter(|nal| !nal.is_empty())
+                .collect();
+            assert_eq!(nal_units(&data).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]

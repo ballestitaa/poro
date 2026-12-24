@@ -4,8 +4,12 @@ use std::collections::VecDeque;
 
 use clipmachine_core::{AudioClipTrack, ClipSnapshot, EncodedAudioPacket, EncodedVideoPacket, QpcUs};
 
-/// Margen extra sobre la ventana pedida (cubre el GOP parcial del borde).
-const MARGIN_US: u64 = 4_000_000;
+/// Margen extra sobre la ventana pedida: lo que tarda en llegar el último frame y en atenderse la
+/// petición. El GOP parcial del borde se conserva aparte (ver `evict`).
+pub const MARGIN_US: u64 = 1_500_000;
+
+/// Holgura del audio para cubrir el GOP parcial con el que empieza el vídeo.
+const GOP_US: u64 = 1_500_000;
 
 pub struct ReplayRingBuffer {
     max_window_us: u64,
@@ -13,6 +17,7 @@ pub struct ReplayRingBuffer {
     /// Una cola por pista, en orden de alta.
     audio: Vec<(String, VecDeque<EncodedAudioPacket>)>,
     video_bytes: usize,
+    audio_bytes: usize,
 }
 
 impl ReplayRingBuffer {
@@ -22,10 +27,17 @@ impl ReplayRingBuffer {
             video: VecDeque::new(),
             audio: Vec::new(),
             video_bytes: 0,
+            audio_bytes: 0,
         }
     }
 
     pub fn push_video(&mut self, packet: EncodedVideoPacket) {
+        // Tras una pausa más larga que la ventana (sesión bloqueada) lo anterior ya no sirve: un clip
+        // que empezara ahí duraría toda la pausa.
+        if self.video.back().is_some_and(|last| packet.pts_us.saturating_sub(last.pts_us) > self.max_window_us) {
+            self.video.clear();
+            self.video_bytes = 0;
+        }
         // El buffer siempre empieza en un punto decodificable.
         if self.video.is_empty() && !packet.is_idr {
             return;
@@ -45,11 +57,13 @@ impl ReplayRingBuffer {
 
     pub fn remove_track(&mut self, name: &str) {
         self.audio.retain(|(n, _)| n != name);
+        self.audio_bytes = self.audio.iter().flat_map(|(_, q)| q).map(|p| p.payload.len()).sum();
     }
 
     /// Ignora paquetes de pistas desconocidas.
     pub fn push_audio(&mut self, track: &str, packet: EncodedAudioPacket) {
         let Some((_, q)) = self.audio.iter_mut().find(|(n, _)| n == track) else { return };
+        self.audio_bytes += packet.payload.len();
         q.push_back(packet);
         self.trim_audio();
     }
@@ -71,16 +85,14 @@ impl ReplayRingBuffer {
     }
 
     fn trim_audio(&mut self) {
-        // Con vídeo, el audio se alinea a su primer IDR; sin vídeo (arranque o
-        // reconstrucción larga) se acota por la ventana máxima.
+        // El audio se alinea al primer IDR del vídeo y, si el vídeo falta o está parado (arranque,
+        // reconstrucción larga, sesión bloqueada), se acota por la ventana máxima.
         for (_, q) in &mut self.audio {
-            let first = match (self.video.front(), q.back()) {
-                (Some(v), _) => v.pts_us,
-                (None, Some(last)) => last.pts_us.saturating_sub(self.max_window_us),
-                (None, None) => continue,
-            };
+            let Some(last) = q.back() else { continue };
+            let bound = last.pts_us.saturating_sub(self.max_window_us + GOP_US);
+            let first = self.video.front().map_or(bound, |v| v.pts_us.max(bound));
             while q.front().is_some_and(|p| p.pts_us < first) {
-                q.pop_front();
+                self.audio_bytes -= q.pop_front().map_or(0, |p| p.payload.len());
             }
         }
     }
@@ -89,6 +101,10 @@ impl ReplayRingBuffer {
     pub fn snapshot(&self, end_us: QpcUs, duration_us: u64, width: u32, height: u32) -> Option<ClipSnapshot> {
         let end = self.video.partition_point(|p| p.pts_us <= end_us);
         if end == 0 {
+            return None;
+        }
+        // Vídeo parado desde hace más que la ventana (sesión bloqueada): no hay nada que guardar.
+        if end_us.saturating_sub(self.video[end - 1].pts_us) > self.max_window_us {
             return None;
         }
         let want = end_us.saturating_sub(duration_us);
@@ -120,7 +136,7 @@ impl ReplayRingBuffer {
     }
 
     pub fn audio_bytes(&self) -> usize {
-        self.audio.iter().flat_map(|(_, q)| q).map(|p| p.payload.len()).sum()
+        self.audio_bytes
     }
 
     pub fn video_len(&self) -> usize {
@@ -158,7 +174,7 @@ mod tests {
             ring.push_video(packet(i));
         }
         assert!(ring.video.front().unwrap().is_idr);
-        assert!(ring.duration_us() >= 14_000_000 && ring.duration_us() <= 15_100_000);
+        assert!(ring.duration_us() >= 11_500_000 && ring.duration_us() <= 12_600_000);
         assert_eq!(ring.video_bytes(), ring.video_len() * 100);
     }
 
@@ -215,7 +231,8 @@ mod tests {
         assert!(snap.audio[1].packets.is_empty());
         let a = &snap.audio[0].packets;
         assert!(a.first().unwrap().pts_us >= snap.base_qpc && a.last().unwrap().pts_us <= end);
-        assert!(ring.audio_bytes() < 11_000); // ~15 s a 60 paquetes/s de 10 bytes
+        assert!(ring.audio_bytes() < 8_000); // ~12,5 s a 60 paquetes/s de 10 bytes
+        assert_eq!(ring.audio_bytes(), ring.audio[0].1.len() * 10);
         ring.remove_track("a");
         assert_eq!(ring.snapshot(end, 1, 2, 2).unwrap().audio.len(), 1);
     }
@@ -227,7 +244,43 @@ mod tests {
         for i in 0..10_000 {
             ring.push_audio("a", audio(i));
         }
-        assert!(ring.audio_bytes() <= (5_000_000 / 21_333 + 2) * 10);
+        assert!(ring.audio_bytes() <= (4_000_000 / 21_333 + 2) * 10);
+    }
+
+    /// La ventana pedida cabe siempre entera, se pida cuando se pida dentro de un GOP.
+    #[test]
+    fn the_whole_window_is_always_available() {
+        let mut ring = ReplayRingBuffer::new(30_000_000);
+        for i in 0..60 * 60 {
+            ring.push_video(packet(i));
+            if i > 60 * 35 {
+                // La petición llega con el último frame todavía en camino.
+                let end = ring.video.back().unwrap().pts_us + 200_000;
+                let snap = ring.snapshot(end, 30_000_000, 2, 2).unwrap();
+                assert!(end - snap.base_qpc >= 30_000_000, "frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_pause_drops_the_old_video_and_keeps_audio_bounded() {
+        let mut ring = ReplayRingBuffer::new(10_000_000);
+        ring.add_track("a");
+        for i in 0..60 * 20 {
+            ring.push_video(packet(i));
+        }
+        // Una hora sin vídeo (sesión bloqueada) con el audio en marcha.
+        let resumed = 1_000_000 + 3_600_000_000;
+        for i in 0..3_600_000_000 / 21_333 {
+            ring.push_audio("a", audio(i));
+        }
+        assert!(ring.audio_bytes() < 700 * 10);
+        assert!(ring.snapshot(resumed, 10_000_000, 2, 2).is_none());
+        let mut back = packet(0);
+        back.pts_us = resumed;
+        ring.push_video(back);
+        assert_eq!((ring.video_len(), ring.video_bytes()), (1, 100));
+        assert_eq!(ring.snapshot(resumed, 10_000_000, 2, 2).unwrap().base_qpc, resumed);
     }
 
     #[test]

@@ -67,11 +67,7 @@ impl VideoCaptureSource for DxgiCapture {
         }
         self.holding = true;
         // LastPresentTime == 0: solo se movió el cursor, la imagen no cambió.
-        if info.LastPresentTime == 0 && !self.fresh {
-            self.release_frame()?;
-            return Ok(None);
-        }
-        self.fresh = false;
+        let image_changed = info.LastPresentTime != 0 || std::mem::take(&mut self.fresh);
         let texture: ID3D11Texture2D = resource.ok_or(CaptureError::AccessLost)?.cast()?;
         let mut tex = Default::default();
         unsafe { texture.GetDesc(&mut tex) };
@@ -80,6 +76,7 @@ impl VideoCaptureSource for DxgiCapture {
             texture,
             capture_qpc_us: now_us(),
             is_hdr_scrgb: tex.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+            image_changed,
         }))
     }
 

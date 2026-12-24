@@ -90,16 +90,17 @@ Registro conciso de las elecciones de arquitectura, librerías y APIs, junto con
 
 ## ADR-009: Pacer de fps constante y re-codificación del último frame
 
-- **Decisión**: el hilo de captura corre un temporizador de alta resolución (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) a `fps`. En cada tick: adquiere con timeout 0, copia el frame nuevo (si lo hay) VRAM->VRAM a `latest`, libera DDA y procesa `latest` al siguiente slot NV12. Si el escritorio no cambió, se re-codifica el mismo frame.
+- **Decisión**: el hilo de captura corre un temporizador de alta resolución (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) a `fps`. En cada tick: recoge lo ya codificado, adquiere con timeout 0, procesa la superficie de DDA directamente al siguiente slot NV12 y la libera. Si no cambiaron ni el escritorio ni el puntero, se re-codifica la misma superficie NV12, aunque el envío anterior siga en vuelo.
 - **Por qué**: DDA solo entrega frames cuando hay cambios; con un escritorio estático eso daría un vídeo de fps variable (y un ring buffer sin IDR cada segundo). Con CFR, GOP=fps garantiza un IDR por segundo exacto y la cola SPSC tiene un caudal predecible.
-- **Coste**: un `CopyResource` por frame nuevo (VRAM->VRAM, ~0.1 ms) a cambio de soltar el frame de DDA de inmediato.
+- **Sin copia intermedia (2.7.1)**: antes se copiaba cada frame a `latest` por si después solo se movía el puntero. No hace falta: en ese caso DDA entrega también la imagen, idéntica (prueba ignorada `pointer_only_frames_carry_the_same_image`: 1792 de 1792). Si no hay slot libre no se adquiere nada, y DDA acumula los cambios.
+- **Pausa**: si la duplicación lleva perdida más tiempo del que abarca el búfer (sesión bloqueada), se deja de codificar hasta que vuelva; el búfer ya solo tenía una imagen congelada.
 - **Drops**: ticks que vencen enteros mientras el hilo estaba ocupado (`dropped_late`), sin slot NV12 libre (`dropped_busy`) o cola SPSC llena (`dropped_queue`, descarta hasta el siguiente IDR).
 
 ## ADR-010: NVENC asíncrono con eventos manual-reset
 
-- **Decisión**: `enableEncodeAsync = 1`, un evento por superficie, `ManualReset` (se resetea justo antes de cada `nvEncEncodePicture`). El hilo espera con `WaitForMultipleObjects([evento_más_antiguo, timer])`: recoge paquetes en cuanto terminan sin bloquear el tick.
+- **Decisión**: `enableEncodeAsync = 1`, un evento por superficie, `ManualReset` (se resetea justo antes de cada `nvEncEncodePicture`). Los paquetes terminados se recogen al empezar cada tick, sin bloquear. (Hasta la 2.7.0 el hilo despertaba también con cada evento; recogerlos un tick después ahorra la mitad de los despertares y solo retrasa el último frame de un clip, como mucho, un periodo. Por eso la latencia «encode» de las estadísticas vale ahora un periodo.)
 - **Alternativa descartada**: modo síncrono (`nvEncLockBitstream` bloqueante tras cada frame): bloquea el hilo ~3-5 ms por frame y a 144 fps consume casi todo el periodo. La primera versión con espera fija de 8 ms lo demostró: p99 de latencia 16 ms y tick de ~5 ms, frente a 3.4 ms y 0.5 ms con eventos.
-- **Detalle**: las entradas se mapean (`MapInputResource`) por frame y se desmapean al recoger el paquete; el registro del recurso es único.
+- **Detalle**: las entradas se mapean (`MapInputResource`) al enviarlas y se desmapean cuando ningún frame en vuelo las usa (cuenta de usos); las salidas (bitstream + evento) son independientes de las entradas. El registro del recurso es único.
 
 ## ADR-011: Shader en runtime y UAV por plano sobre NV12
 

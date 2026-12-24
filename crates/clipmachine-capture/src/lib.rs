@@ -73,6 +73,8 @@ pub struct CapturedFrame {
     pub texture: ID3D11Texture2D,
     pub capture_qpc_us: QpcUs,
     pub is_hdr_scrgb: bool,
+    /// `false`: solo cambió el puntero; la superficie trae la misma imagen que la anterior.
+    pub image_changed: bool,
 }
 
 /// Fuente de captura de vídeo zero-copy en VRAM.

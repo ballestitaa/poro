@@ -18,7 +18,8 @@ const CLSID_AAC_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2ba21
 
 pub struct AacEncoder {
     mft: IMFTransform,
-    out_size: u32,
+    /// Muestra de salida y su búfer, los mismos para todos los frames.
+    output: (IMFSample, IMFMediaBuffer),
     /// Frames de entrada ya enviados (para los timestamps del MFT).
     sent: i64,
 }
@@ -55,7 +56,9 @@ impl AacEncoder {
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             let out_size = mft.GetOutputStreamInfo(0)?.cbSize.max(8192);
-            Ok(Self { mft, out_size, sent: 0 })
+            let output = (MFCreateSample()?, MFCreateMemoryBuffer(out_size)?);
+            output.0.AddBuffer(&output.1)?;
+            Ok(Self { mft, output, sent: 0 })
         }
     }
 
@@ -87,12 +90,11 @@ impl AacEncoder {
 
     fn pull(&mut self) -> Result<Option<Vec<u8>>, AudioError> {
         unsafe {
-            let buffer = MFCreateMemoryBuffer(self.out_size)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buffer)?;
+            let (sample, buffer) = &self.output;
+            buffer.SetCurrentLength(0)?;
             let mut data = [MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
-                pSample: ManuallyDrop::new(Some(sample)),
+                pSample: ManuallyDrop::new(Some(sample.clone())),
                 dwStatus: 0,
                 pEvents: ManuallyDrop::new(None),
             }];

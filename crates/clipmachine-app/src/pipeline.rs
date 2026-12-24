@@ -6,20 +6,18 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clipmachine_buffer::MARGIN_US;
 use clipmachine_capture::{
-    create_nv12_texture, is_device_lost, CaptureError, ColorAndScaleParams, ComputeProcessor, DxgiCapture, GpuContext,
-    GpuFrameProcessor, GraphicsError, VideoCaptureSource,
+    create_nv12_texture, is_device_lost, CaptureError, CapturedFrame, ColorAndScaleParams, ComputeProcessor, DxgiCapture,
+    GpuContext, GpuFrameProcessor, GraphicsError, VideoCaptureSource,
 };
 use clipmachine_core::{now_us, Config, EncodedVideoPacket, MmcssBoost, QpcUs, VideoEncoderConfig};
 use clipmachine_nvenc::{HardwareVideoEncoder, MfEncoder, NvencEncoder};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Threading::{
-    CreateWaitableTimerExW, SetWaitableTimer,
-    WaitForMultipleObjects, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
+    CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, THREAD_PRIORITY_HIGHEST, TIMER_ALL_ACCESS,
 };
 
 use crate::cursor::{CursorAt, CursorPainter};
@@ -42,8 +40,6 @@ struct Pipeline {
     encoder: Box<dyn HardwareVideoEncoder>,
     pool: Vec<ID3D11Texture2D>,
     processor: ComputeProcessor,
-    /// Último frame del escritorio, copiado en VRAM para soltar DDA cuanto antes.
-    latest: Option<ID3D11Texture2D>,
     capture: DxgiCapture,
     gpu: GpuContext,
     params: ColorAndScaleParams,
@@ -51,14 +47,17 @@ struct Pipeline {
     /// Esquina superior izquierda del monitor en el escritorio virtual.
     origin: (i32, i32),
     next_slot: usize,
-    /// `latest` cambió desde el último frame procesado.
-    fresh: bool,
     /// Superficie y puntero del último frame procesado.
     shown: Option<(usize, Option<CursorAt>)>,
     submitted: VecDeque<QpcUs>,
     retry_at: QpcUs,
     attempts: usize,
     lost: bool,
+    /// Último instante con la duplicación viva, para dejar de codificar si tarda en volver.
+    alive_at: QpcUs,
+    /// Lo que abarca el búfer: pasado ese tiempo sin captura solo contiene una imagen congelada.
+    window_us: u64,
+    paused: bool,
 }
 
 impl Pipeline {
@@ -101,25 +100,28 @@ impl Pipeline {
             encoder,
             pool,
             processor,
-            latest: None,
             capture,
             gpu,
             next_slot: 0,
-            fresh: false,
             shown: None,
             submitted: VecDeque::new(),
             retry_at: 0,
             attempts: 0,
             lost: false,
+            alive_at: now_us(),
+            window_us: u64::from(config.buffer_seconds) * 1_000_000 + MARGIN_US,
+            paused: false,
         })
     }
 
-    /// Copia el frame nuevo (si lo hay) a `latest`, VRAM -> VRAM.
-    fn grab(&mut self, stats: &Stats) -> Result<(), CaptureError> {
+    /// El frame nuevo del escritorio, si lo hay. También llega cuando solo cambió el puntero, con la
+    /// misma imagen. Hay que soltarlo con `release_frame` en cuanto se procese.
+    fn grab(&mut self, stats: &Stats) -> Result<Option<CapturedFrame>, CaptureError> {
         if self.lost {
             if now_us() < self.retry_at {
-                return Ok(());
+                return Ok(None);
             }
+            self.processor.forget_source();
             match self.capture.recreate() {
                 Ok(()) => {
                     self.lost = false;
@@ -131,45 +133,24 @@ impl Pipeline {
                 Err(e) => {
                     tracing::debug!("recreando duplicación: {e}");
                     self.schedule_retry();
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
+        self.alive_at = now_us();
         let frame = match self.capture.acquire_frame(0) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(None),
             Err(CaptureError::AccessLost) => {
                 stats.access_lost.fetch_add(1, Relaxed);
                 self.lost = true;
                 self.schedule_retry();
-                return Ok(());
+                return Ok(None);
             }
             Err(e) => return Err(e),
         };
-        let mut src = D3D11_TEXTURE2D_DESC::default();
-        unsafe { frame.texture.GetDesc(&mut src) };
-        let stale = self.latest.as_ref().is_none_or(|t| {
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            unsafe { t.GetDesc(&mut d) };
-            (d.Width, d.Height, d.Format) != (src.Width, src.Height, src.Format)
-        });
-        if stale {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-                ..src
-            };
-            let mut texture = None;
-            unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-            self.latest = texture;
-        }
-        unsafe { self.gpu.context.CopyResource(self.latest.as_ref().expect("latest"), &frame.texture) };
-        self.capture.release_frame()?;
-        self.fresh = true;
-        stats.captured.fetch_add(1, Relaxed);
-        Ok(())
+        stats.captured.fetch_add(u64::from(frame.image_changed), Relaxed);
+        Ok(Some(frame))
     }
 
     fn schedule_retry(&mut self) {
@@ -178,29 +159,36 @@ impl Pipeline {
         self.retry_at = now_us() + ms * 1000;
     }
 
-    /// Envía el frame actual al codificador. Si ni el escritorio ni el puntero han cambiado se
+    /// Captura y envía un frame al codificador. El escritorio se procesa directamente desde la
+    /// superficie de la duplicación, sin copia intermedia. Si ni él ni el puntero han cambiado se
     /// reenvía la superficie anterior, sin volver a usar la GPU para procesarla.
     fn encode(&mut self, pts: QpcUs, force_idr: bool, stats: &Stats) -> Result<bool, RecorderError> {
-        let Some(latest) = &self.latest else { return Ok(false) };
-        let cursor = self.cursor.sample(&self.gpu.device, self.origin);
-        let at = cursor.as_ref().map(|c| c.at);
-        let repeat = self.shown.filter(|&(slot, shown)| !self.fresh && shown == at && self.encoder.free_slot(slot));
-        let slot = match repeat {
-            Some((slot, _)) => slot,
-            None => {
-                let slot = self.next_slot;
-                if !self.encoder.free_slot(slot) {
-                    stats.dropped_busy.fetch_add(1, Relaxed);
-                    return Ok(false);
-                }
+        let slot = self.next_slot;
+        if !self.encoder.can_submit() || !self.encoder.is_idle(slot) {
+            // Sin adquirir nada: la duplicación acumula los cambios hasta el siguiente tick.
+            stats.dropped_busy.fetch_add(1, Relaxed);
+            return Ok(false);
+        }
+        if let Some(frame) = self.grab(stats)? {
+            let cursor = self.cursor.sample(&self.gpu.device, self.origin);
+            let at = cursor.as_ref().map(|c| c.at);
+            let shown = self.shown.filter(|&(_, shown)| !frame.image_changed && shown == at);
+            if shown.is_none() {
                 self.processor.set_cursor(cursor.map(|c| (c.sprite, c.at.x, c.at.y)));
-                self.processor.process_to_nv12(latest, &self.pool[slot], &self.params)?;
+                self.processor.process_to_nv12(&frame.texture, &self.pool[slot], &self.params)?;
                 self.next_slot = (slot + 1) % POOL;
                 self.shown = Some((slot, at));
-                self.fresh = false;
-                slot
             }
-        };
+            self.capture.release_frame()?;
+        }
+        // Sesión bloqueada o pantalla no capturable durante más tiempo del que guarda el búfer: ya
+        // solo contiene la misma imagen congelada, así que se deja descansar al codificador.
+        if self.lost && now_us().saturating_sub(self.alive_at) > self.window_us {
+            self.paused = true;
+            return Ok(false);
+        }
+        let Some((slot, _)) = self.shown else { return Ok(false) };
+        let force_idr = std::mem::take(&mut self.paused) || force_idr;
         self.submitted.push_back(now_us());
         self.encoder.submit_frame(slot, pts, force_idr)?;
         Ok(true)
@@ -255,26 +243,19 @@ impl Pacer {
         Ok(Self { timer })
     }
 
-    /// Duerme hasta `deadline`. Devuelve `true` si antes se señaló `wake`
-    /// (el codificador terminó un frame).
-    fn sleep_until(&self, deadline: QpcUs, wake: Option<HANDLE>) -> bool {
+    /// Duerme hasta `deadline`.
+    fn sleep_until(&self, deadline: QpcUs) {
         let now = now_us();
         if deadline <= now {
-            return false;
+            return;
         }
         // Negativo = relativo, en unidades de 100 ns.
         let due = -(((deadline - now) * 10) as i64);
         unsafe {
             if SetWaitableTimer(self.timer, &due, 0, None, None, false).is_err() {
                 std::thread::sleep(Duration::from_micros(deadline - now));
-                return false;
-            }
-            match wake {
-                Some(event) => WaitForMultipleObjects(&[event, self.timer], false, INFINITE) == WAIT_OBJECT_0,
-                None => {
-                    WaitForSingleObject(self.timer, INFINITE);
-                    false
-                }
+            } else {
+                WaitForSingleObject(self.timer, INFINITE);
             }
         }
     }
@@ -314,20 +295,8 @@ pub fn run(args: Args) {
     let elapsed_ticks = || ((now_us() - start) as f64 / period) as u64;
 
     while !stop.load(Relaxed) {
-        // Mientras espera el tick, recoge los frames según el codificador los termina.
-        let mut drain_error = None;
-        while let Some(p) = pipeline.as_mut() {
-            if !pacer.sleep_until(due(tick), p.encoder.pending_event()) {
-                break;
-            }
-            if let Err(e) = sink.drain(p, 0, &stats) {
-                drain_error = Some(e);
-                break;
-            }
-        }
-        if pipeline.is_none() {
-            pacer.sleep_until(due(tick), None);
-        }
+        // Un solo despertar por frame: lo que el codificador terminó se recoge en el siguiente tick.
+        pacer.sleep_until(due(tick));
         let began = now_us();
         let Some(p) = pipeline.as_mut() else {
             // Sin GPU utilizable: reintentar la reconstrucción completa.
@@ -346,14 +315,10 @@ pub fn run(args: Args) {
         };
 
         let result = (|| -> Result<(), RecorderError> {
-            if let Some(e) = drain_error {
-                return Err(e);
-            }
             if inject_device_lost.swap(false, Relaxed) {
                 return Err(CaptureError::DeviceLost.into());
             }
             sink.drain(p, 0, &stats)?;
-            p.grab(&stats)?;
             if p.encode(due(tick), force_idr, &stats)? {
                 force_idr = false;
             }

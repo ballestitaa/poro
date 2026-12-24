@@ -48,7 +48,7 @@ Leer en este orden estricto antes de escribir código:
 
 ### 2.7 App de uso diario (`clipmachine-tray` + `clipmachine-settings`)
 
-- **Ajustes (HUD)**: `clipmachine-settings.exe` (debe estar junto a `clipmachine-tray.exe`) es una ventana egui oscura con tarjetas: carpeta (con selector), duración del clip, memoria de grabación (con RAM estimada), atajo (se captura pulsando la combinación), voz, resolución/FPS/calidad/monitor con desplegables, pistas de audio (reordenar, quitar, añadir eligiendo entre las apps abiertas) y un interruptor de color. Al guardar escribe `config.toml` (sin los comentarios de la plantilla) y sale con código 10; la bandeja lo detecta y recarga. Mientras está abierta ocupa ~100 MB; cerrada, nada. Los ajustes sin control en la ventana (LUT, gamma, contraste, `stretch`) siguen en el TOML.
+- **Ajustes (HUD)**: `clipmachine-settings.exe` (debe estar junto a `clipmachine-tray.exe`) es una ventana egui oscura con tarjetas: carpeta (con selector), duración del clip, RAM estimada, atajo (se captura pulsando la combinación), voz, resolución/FPS/calidad/monitor con desplegables, pistas de audio (reordenar, quitar, añadir eligiendo entre las apps abiertas) y un interruptor de color. Al guardar escribe `config.toml` (sin los comentarios de la plantilla) y sale con código 10; la bandeja lo detecta y recarga. Mientras está abierta ocupa ~100 MB; cerrada, nada. Los ajustes sin control en la ventana (LUT, gamma, contraste, `stretch`) siguen en el TOML.
 - **Grabar tal cual se ve**: el TOML por defecto usa resolución nativa (`width = height = 0`) y `stretch = "force_fill"` (una fuente 4:3 estirada por el driver se estira también en el clip). Se eliminó toda lectura del driver NVIDIA (había un módulo NVAPI que convertía la vibrance digital en saturación; se retiró por decisión del usuario). El color queda solo como parámetros manuales opcionales en `[color]` (`vibrance`, `saturation`, `lut_path`, etc., por defecto sin cambio). Aviso: DDA captura antes de que el driver aplique la vibrance digital, así que un clip puede salir menos saturado que la pantalla; si importa, se corrige a mano con `saturation` o una LUT.
 
 Arranque: `target\release\clipmachine-tray.exe` (sin consola; una sola instancia). Todo se configura en **`config.toml` junto al `.exe`**; si no existe se crea desde [`config.template.toml`](config.template.toml) (embebida en el binario). Un argumento opcional da otra ruta. El log es `clipmachine.log` junto al `config.toml` (se trunca a 1 MB).
@@ -353,6 +353,19 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Iniciar con Windows** en Ajustes → Clips: la entrada `Run` de HKCU del instalador, aplicada al momento.
 - **Comprobado**: tests; copia editada con un clip sintético (recorte de 5 a 12 s: 7,03 s y una pista); capturas de la biblioteca, el editor y los ajustes. El test `track_list_add_remove_and_persist` falla a veces en paralelo con los otros de GPU y pasa en serie (`--test-threads=1`).
 - **Sin verificar**: con ratón y teclado, el menú «Mover», Ctrl+C y el volumen general; pegar en Discord; activar y desactivar el arranque y reiniciar Windows (si se desactivó desde el Administrador de tareas, el interruptor seguirá saliendo encendido).
+
+## 2.7.1: repaso de recursos del sistema de grabación
+
+- **Vídeo**: sin la copia de cada frame a VRAM; el shader lee la superficie de la duplicación (ADR-009). El hilo despierta una vez por frame en lugar de dos o tres (ADR-010). El device D3D11 se crea con `PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`: 6 hilos menos del controlador.
+- **Sesión bloqueada**: pasado lo que dura el búfer sin poder capturar, se deja de codificar hasta que vuelva la pantalla. El búfer descarta lo anterior a una pausa así y acota el audio.
+- **Memoria**: la bandeja conserva `clip_seconds` + 1,5 s y el GOP parcial (antes `buffer_seconds` + 4 s): de unos 39 s a unos 32 s. `buffer_seconds` sigue en `config.toml` por compatibilidad, pero la bandeja no lo usa, y se ha quitado «Memoria de grabación» de los ajustes. El muxer escribe desde los paquetes del búfer, sin duplicar el clip en RAM al guardar.
+- **Audio**: las pistas de aplicaciones cerradas despiertan 10 veces por segundo (antes 33) y comparten la lista de procesos. Se reutilizan los búferes de WASAPI y de salida del AAC.
+- **Voz**: el hilo duerme hasta que puede haber un bloque de 80 ms (antes, cada 25 ms) y mira los archivos de aviso cada 0,5 s o solo si hay disparo o duda.
+- **AMD/Intel**: para saber si un frame es clave ya no se recorre entero.
+- **Medido** contra la 2.7.0, las dos a la vez con la misma pantalla en movimiento (RTX 4060, 30 fps, 5 pistas, binario `clipmachine`, sin voz): CPU de 1,72 % a 1,09 % de un núcleo, 3D de 1,73 % a 0,82 %, despertares de 589 a 440 por segundo, hilos de 29 a 23. El codificador de vídeo queda igual (9,9 % y 9,3 %). Estas cifras usan ciclos de CPU: no se comparan con las de la 2.6.4, sacadas del contador de Windows.
+- **Comprobado**: clips a 30 y 60 fps, reconstrucción tras perder la GPU, un tono suave por el sistema y por una aplicación (mismo nivel que en la 2.7.0), 40 ciclos de arranque y parada sin crecimiento sostenido y el hilo de voz con la frase sintética.
+- **Descartado**: grabar a menos fps con la pantalla quieta (daría clips de fps variable, que algunos editores llevan mal) y bajar NVENC a P1 (perdería calidad).
+- **Sin verificar**: un juego real, bloquear la sesión de verdad (la pausa solo tiene pruebas del búfer), HDR, pantalla girada, AMD/Intel con su tarjeta y la voz con tu micro.
 
 ## 2.6.4: menos gráfica y procesador al grabar, y ajustes de vídeo
 

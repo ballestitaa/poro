@@ -32,6 +32,8 @@ pub struct Capture {
     event: HANDLE,
     /// Loopback de un proceso: su búfer es muy corto y hay que leerlo en cada aviso.
     per_process: bool,
+    /// Copia del último paquete: el búfer de WASAPI se devuelve antes de procesarlo.
+    pcm: Vec<i16>,
 }
 
 fn flow_of(kind: TrackKind) -> EDataFlow {
@@ -188,7 +190,7 @@ impl Capture {
                 Ok(c)
             });
             match capture {
-                Ok(capture) => Ok(Self { client, capture, event, per_process }),
+                Ok(capture) => Ok(Self { client, capture, event, per_process, pcm: Vec::new() }),
                 Err(e) => {
                     let _ = CloseHandle(event);
                     Err(e.into())
@@ -222,14 +224,15 @@ impl Capture {
                 } else {
                     now_us().saturating_sub(u64::from(frames) * 1_000_000 / RATE)
                 };
-                let pcm: Vec<i16> = if flags & 0x2 != 0 {
+                self.pcm.clear();
+                if flags & 0x2 != 0 {
                     // AUDCLNT_BUFFERFLAGS_SILENT: el contenido no es válido.
-                    vec![0; frames as usize * 2]
+                    self.pcm.resize(frames as usize * 2, 0);
                 } else {
-                    std::slice::from_raw_parts(data as *const i16, frames as usize * 2).to_vec()
-                };
+                    self.pcm.extend_from_slice(std::slice::from_raw_parts(data as *const i16, frames as usize * 2));
+                }
                 self.capture.ReleaseBuffer(frames)?;
-                out(ts, &pcm);
+                out(ts, &self.pcm);
             }
         }
         Ok(())

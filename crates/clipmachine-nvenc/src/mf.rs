@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use clipmachine_core::{EncodedVideoPacket, QpcUs, VideoEncoderConfig};
 use windows::core::{Interface, GUID};
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Multithread, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
@@ -31,7 +30,8 @@ pub struct MfEncoder {
     codec: ICodecAPI,
     _manager: IMFDXGIDeviceManager,
     textures: Vec<ID3D11Texture2D>,
-    busy: Vec<bool>,
+    /// Frames en vuelo que leen cada textura.
+    uses: Vec<u32>,
     pending: VecDeque<Pending>,
     ready: VecDeque<EncodedVideoPacket>,
     /// Frames que el codificador ha pedido y todavía no ha recibido.
@@ -105,9 +105,18 @@ fn video_type(subtype: GUID, cfg: &VideoEncoderConfig) -> windows::core::Result<
     }
 }
 
-/// Contiene un NAL del tipo pedido (flujo Annex B).
-fn has_nal(data: &[u8], kind: u8) -> bool {
-    data.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == kind)
+/// `(es IDR, trae SPS)`. Las cabeceras van delante de la imagen: basta con mirar hasta el primer
+/// trozo de imagen (tipos 1 a 5) en vez de recorrer todo el frame.
+fn frame_kind(data: &[u8]) -> (bool, bool) {
+    let mut has_sps = false;
+    for w in data.windows(4).filter(|w| w[..3] == [0, 0, 1]) {
+        match w[3] & 0x1f {
+            7 => has_sps = true,
+            kind @ 1..=5 => return (kind == 5, has_sps),
+            _ => {}
+        }
+    }
+    (false, has_sps)
 }
 
 impl MfEncoder {
@@ -171,7 +180,7 @@ impl MfEncoder {
                 codec,
                 _manager: manager,
                 textures: Vec::new(),
-                busy: Vec::new(),
+                uses: Vec::new(),
                 pending: VecDeque::new(),
                 ready: VecDeque::new(),
                 wanted: 0,
@@ -239,15 +248,15 @@ impl MfEncoder {
             media.Unlock()?;
             copy
         };
-        let is_idr = has_nal(&payload, 5);
-        if is_idr && !has_nal(&payload, 7) {
+        let (is_idr, has_sps) = frame_kind(&payload);
+        if is_idr && !has_sps {
             if self.header.is_empty() {
                 self.header = self.sequence_header()?;
             }
             payload.splice(0..0, self.header.iter().copied());
         }
         let Some(done) = self.pending.pop_front() else { return Ok(()) };
-        self.busy[done.slot] = false;
+        self.uses[done.slot] -= 1;
         self.ready.push_back(EncodedVideoPacket {
             pts_us: done.pts_us,
             duration_us: 1_000_000 / self.fps.max(1),
@@ -275,24 +284,23 @@ impl HardwareVideoEncoder for MfEncoder {
             return Err(EncoderError::Usage("el pool ya está registrado"));
         }
         self.textures = textures.to_vec();
-        self.busy = vec![false; textures.len()];
+        self.uses = vec![0; textures.len()];
         Ok(())
     }
 
-    fn free_slot(&self, idx: usize) -> bool {
-        self.wanted > 0 && self.busy.get(idx) == Some(&false)
+    fn can_submit(&self) -> bool {
+        self.wanted > 0
     }
 
-    /// Los eventos de Media Foundation no son un `HANDLE`: se recogen en cada tick.
-    fn pending_event(&self) -> Option<HANDLE> {
-        None
+    fn is_idle(&self, idx: usize) -> bool {
+        self.uses.get(idx) == Some(&0)
     }
 
     fn submit_frame(&mut self, idx: usize, pts_us: QpcUs, force_idr: bool) -> Result<(), EncoderError> {
         if idx >= self.textures.len() {
             return Err(EncoderError::Usage("índice de pool fuera de rango"));
         }
-        if !self.free_slot(idx) {
+        if !self.can_submit() {
             return Err(EncoderError::Busy);
         }
         unsafe {
@@ -311,7 +319,7 @@ impl HardwareVideoEncoder for MfEncoder {
             self.transform.ProcessInput(0, &sample, 0)?;
         }
         self.wanted -= 1;
-        self.busy[idx] = true;
+        self.uses[idx] += 1;
         self.pending.push_back(Pending { slot: idx, pts_us });
         Ok(())
     }
@@ -353,5 +361,18 @@ impl Drop for MfEncoder {
             }
             let _ = self.activate.ShutdownObject();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_kind;
+
+    #[test]
+    fn frame_kind_stops_at_the_first_slice() {
+        assert_eq!(frame_kind(&[0, 0, 0, 1, 9, 16, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 1, 0x65, 3]), (true, true));
+        assert_eq!(frame_kind(&[0, 0, 0, 1, 0x65, 3, 0, 0, 1, 0x65, 3]), (true, false));
+        assert_eq!(frame_kind(&[0, 0, 1, 6, 5, 0, 0, 1, 0x41, 9, 0, 0, 1, 0x65, 1]), (false, false));
+        assert_eq!(frame_kind(&[]), (false, false));
     }
 }

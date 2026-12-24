@@ -41,10 +41,11 @@ pub trait HardwareVideoEncoder: Send {
     fn poll_bitstream(&mut self) -> Result<Option<EncodedVideoPacket>, EncoderError>;
     /// Espera al frame más antiguo en vuelo (para vaciar al cerrar).
     fn wait_bitstream(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError>;
-    /// Se puede enviar ya un frame desde esta superficie del pool.
-    fn free_slot(&self, idx: usize) -> bool;
-    /// Evento que se señala cuando hay un frame terminado, si el codificador ofrece uno.
-    fn pending_event(&self) -> Option<HANDLE>;
+    /// El codificador acepta otro frame ahora mismo. Puede ser de una superficie que todavía esté
+    /// leyendo: así se repite el último frame sin volver a procesarlo.
+    fn can_submit(&self) -> bool;
+    /// Nadie está leyendo esta superficie del pool: se puede escribir en ella.
+    fn is_idle(&self, idx: usize) -> bool;
     fn reconfigure(&mut self, cfg: &VideoEncoderConfig) -> Result<(), EncoderError>;
 }
 
@@ -96,17 +97,27 @@ macro_rules! call {
     }};
 }
 
-struct Slot {
+/// Superficie del pool.
+struct Input {
     registered: nv::NV_ENC_REGISTERED_PTR,
     mapped: nv::NV_ENC_INPUT_PTR,
-    bitstream: nv::NV_ENC_OUTPUT_PTR,
-    event: HANDLE,
+    format: nv::NV_ENC_BUFFER_FORMAT,
+    /// Frames en vuelo que la leen; se desmapea al llegar a 0.
+    uses: u32,
     /// Mantiene viva la textura mientras esté registrada.
     _texture: ID3D11Texture2D,
 }
 
+/// Búfer de salida con su aviso de frame terminado.
+struct Output {
+    bitstream: nv::NV_ENC_OUTPUT_PTR,
+    event: HANDLE,
+    busy: bool,
+}
+
 struct Pending {
-    slot: usize,
+    input: usize,
+    output: usize,
     pts_us: QpcUs,
 }
 
@@ -115,7 +126,8 @@ pub struct NvencEncoder {
     handle: *mut c_void,
     init: nv::NV_ENC_INITIALIZE_PARAMS,
     config: Box<nv::NV_ENC_CONFIG>,
-    slots: Vec<Slot>,
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
     pending: VecDeque<Pending>,
     sequence: u64,
     _device: ID3D11Device,
@@ -132,7 +144,8 @@ impl NvencEncoder {
             handle: null_mut(),
             init: unsafe { std::mem::zeroed() },
             config: Box::new(unsafe { std::mem::zeroed() }),
-            slots: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             pending: VecDeque::new(),
             sequence: 0,
             _device: device.clone(),
@@ -229,15 +242,15 @@ impl NvencEncoder {
 
     fn receive(&mut self, timeout_ms: u32) -> Result<Option<EncodedVideoPacket>, EncoderError> {
         let Some(front) = self.pending.front() else { return Ok(None) };
-        let (idx, pts_us) = (front.slot, front.pts_us);
-        if unsafe { WaitForSingleObject(self.slots[idx].event, timeout_ms) } != WAIT_OBJECT_0 {
+        let (input, output, pts_us) = (front.input, front.output, front.pts_us);
+        if unsafe { WaitForSingleObject(self.outputs[output].event, timeout_ms) } != WAIT_OBJECT_0 {
             return Ok(None);
         }
         self.pending.pop_front();
 
         let mut lock: nv::NV_ENC_LOCK_BITSTREAM = unsafe { std::mem::zeroed() };
         lock.version = nv::NV_ENC_LOCK_BITSTREAM_VER;
-        lock.outputBitstream = self.slots[idx].bitstream;
+        lock.outputBitstream = self.outputs[output].bitstream;
         call!(self, nvEncLockBitstream(self.handle, &mut lock))?;
         // Única copia a RAM: el bitstream ya comprimido.
         let data = unsafe {
@@ -245,9 +258,10 @@ impl NvencEncoder {
         };
         let payload = data.into();
         let is_idr = lock.pictureType == nv::NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
-        call!(self, nvEncUnlockBitstream(self.handle, self.slots[idx].bitstream))?;
-        call!(self, nvEncUnmapInputResource(self.handle, self.slots[idx].mapped))?;
-        self.slots[idx].mapped = null_mut();
+        call!(self, nvEncUnlockBitstream(self.handle, self.outputs[output].bitstream))?;
+        self.outputs[output].busy = false;
+        self.inputs[input].uses -= 1;
+        self.unmap_unused(input)?;
 
         let sequence = self.sequence;
         self.sequence += 1;
@@ -260,19 +274,29 @@ impl NvencEncoder {
         }))
     }
 
+    fn unmap_unused(&mut self, idx: usize) -> Result<(), EncoderError> {
+        if self.inputs[idx].uses == 0 && !self.inputs[idx].mapped.is_null() {
+            let mapped = std::mem::replace(&mut self.inputs[idx].mapped, null_mut());
+            call!(self, nvEncUnmapInputResource(self.handle, mapped))?;
+        }
+        Ok(())
+    }
+
+    /// Registra una superficie y crea un búfer de salida.
     fn add_slot(&mut self, texture: &ID3D11Texture2D) -> Result<(), EncoderError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
 
-        // El slot entra en la lista antes de registrar nada: Drop limpia a medias.
-        self.slots.push(Slot {
+        // Entran en la lista antes de registrar nada: Drop limpia a medias.
+        self.inputs.push(Input {
             registered: null_mut(),
             mapped: null_mut(),
-            bitstream: null_mut(),
-            event: HANDLE::default(),
+            format: nv::NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
+            uses: 0,
             _texture: texture.clone(),
         });
-        let idx = self.slots.len() - 1;
+        self.outputs.push(Output { bitstream: null_mut(), event: HANDLE::default(), busy: false });
+        let idx = self.inputs.len() - 1;
 
         let mut reg: nv::NV_ENC_REGISTER_RESOURCE = unsafe { std::mem::zeroed() };
         reg.version = nv::NV_ENC_REGISTER_RESOURCE_VER;
@@ -283,19 +307,19 @@ impl NvencEncoder {
         reg.bufferFormat = nv::NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
         reg.bufferUsage = nv::NV_ENC_BUFFER_USAGE::NV_ENC_INPUT_IMAGE;
         call!(self, nvEncRegisterResource(self.handle, &mut reg))?;
-        self.slots[idx].registered = reg.registeredResource;
+        self.inputs[idx].registered = reg.registeredResource;
 
         let mut bs: nv::NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
         bs.version = nv::NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
         call!(self, nvEncCreateBitstreamBuffer(self.handle, &mut bs))?;
-        self.slots[idx].bitstream = bs.bitstreamBuffer;
+        self.outputs[idx].bitstream = bs.bitstreamBuffer;
 
         let event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
         if let Err(e) = self.register_event(event) {
             unsafe { CloseHandle(event)? };
             return Err(e);
         }
-        self.slots[idx].event = event;
+        self.outputs[idx].event = event;
         Ok(())
     }
 
@@ -307,7 +331,7 @@ impl NvencEncoder {
     }
 
     fn end_of_stream(&mut self) -> Result<(), EncoderError> {
-        let Some(event) = self.slots.first().map(|s| s.event).filter(|e| !e.is_invalid()) else { return Ok(()) };
+        let Some(event) = self.outputs.first().map(|s| s.event).filter(|e| !e.is_invalid()) else { return Ok(()) };
         let mut pic: nv::NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = nv::NV_ENC_PIC_PARAMS_VER;
         pic.encodePicFlags = nv::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_EOS.0;
@@ -321,45 +345,48 @@ impl NvencEncoder {
 
 impl HardwareVideoEncoder for NvencEncoder {
     fn register_input_pool(&mut self, textures: &[ID3D11Texture2D]) -> Result<(), EncoderError> {
-        if !self.slots.is_empty() {
+        if !self.inputs.is_empty() {
             return Err(EncoderError::Usage("el pool ya está registrado"));
         }
         textures.iter().try_for_each(|t| self.add_slot(t))
     }
 
     fn submit_frame(&mut self, idx: usize, pts_us: QpcUs, force_idr: bool) -> Result<(), EncoderError> {
-        if idx >= self.slots.len() {
+        if idx >= self.inputs.len() {
             return Err(EncoderError::Usage("índice de pool fuera de rango"));
         }
-        if !self.free_slot(idx) {
-            return Err(EncoderError::Busy);
+        let Some(output) = self.outputs.iter().position(|o| !o.busy) else { return Err(EncoderError::Busy) };
+        if self.inputs[idx].mapped.is_null() {
+            let mut map: nv::NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
+            map.version = nv::NV_ENC_MAP_INPUT_RESOURCE_VER;
+            map.registeredResource = self.inputs[idx].registered;
+            call!(self, nvEncMapInputResource(self.handle, &mut map))?;
+            self.inputs[idx].mapped = map.mappedResource;
+            self.inputs[idx].format = map.mappedBufferFmt;
         }
-        let mut map: nv::NV_ENC_MAP_INPUT_RESOURCE = unsafe { std::mem::zeroed() };
-        map.version = nv::NV_ENC_MAP_INPUT_RESOURCE_VER;
-        map.registeredResource = self.slots[idx].registered;
-        call!(self, nvEncMapInputResource(self.handle, &mut map))?;
 
         let mut pic: nv::NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = nv::NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = self.init.encodeWidth;
         pic.inputHeight = self.init.encodeHeight;
-        pic.inputBuffer = map.mappedResource;
-        pic.bufferFmt = map.mappedBufferFmt;
-        pic.outputBitstream = self.slots[idx].bitstream;
-        pic.completionEvent = self.slots[idx].event.0;
+        pic.inputBuffer = self.inputs[idx].mapped;
+        pic.bufferFmt = self.inputs[idx].format;
+        pic.outputBitstream = self.outputs[output].bitstream;
+        pic.completionEvent = self.outputs[output].event.0;
         pic.inputTimeStamp = pts_us;
         pic.pictureStruct = nv::NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
         if force_idr {
             pic.encodePicFlags = nv::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR.0
                 | nv::_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS.0;
         }
-        unsafe { ResetEvent(self.slots[idx].event)? };
+        unsafe { ResetEvent(self.outputs[output].event)? };
         if let Err(e) = call!(self, nvEncEncodePicture(self.handle, &mut pic)) {
-            let _ = call!(self, nvEncUnmapInputResource(self.handle, map.mappedResource));
+            let _ = self.unmap_unused(idx);
             return Err(e);
         }
-        self.slots[idx].mapped = map.mappedResource;
-        self.pending.push_back(Pending { slot: idx, pts_us });
+        self.inputs[idx].uses += 1;
+        self.outputs[output].busy = true;
+        self.pending.push_back(Pending { input: idx, output, pts_us });
         Ok(())
     }
 
@@ -371,15 +398,12 @@ impl HardwareVideoEncoder for NvencEncoder {
         self.receive(timeout_ms)
     }
 
-    /// Superficie sin frame en vuelo.
-    fn free_slot(&self, idx: usize) -> bool {
-        self.slots.get(idx).is_some_and(|s| s.mapped.is_null())
+    fn can_submit(&self) -> bool {
+        self.outputs.iter().any(|o| !o.busy)
     }
 
-    /// Evento (manual-reset) del frame más antiguo en vuelo, para esperarlo
-    /// junto a otros handles sin bloquear por separado.
-    fn pending_event(&self) -> Option<HANDLE> {
-        self.pending.front().map(|p| self.slots[p.slot].event)
+    fn is_idle(&self, idx: usize) -> bool {
+        self.inputs.get(idx).is_some_and(|i| i.uses == 0)
     }
 
     /// Cambia bitrate/GOP/fps en caliente (la resolución exige una sesión nueva).
@@ -412,14 +436,14 @@ impl Drop for NvencEncoder {
         if let Err(e) = self.end_of_stream() {
             tracing::debug!("NVENC EOS: {e}");
         }
-        for slot in std::mem::take(&mut self.slots) {
-            let h = self.handle;
+        let h = self.handle;
+        for input in &self.inputs {
+            if let Some(f) = self.api.nvEncUnmapInputResource.filter(|_| !input.mapped.is_null()) {
+                unsafe { f(h, input.mapped) };
+            }
+        }
+        for slot in std::mem::take(&mut self.outputs) {
             unsafe {
-                if !slot.mapped.is_null() {
-                    if let Some(f) = self.api.nvEncUnmapInputResource {
-                        f(h, slot.mapped);
-                    }
-                }
                 if !slot.event.is_invalid() {
                     if let Some(f) = self.api.nvEncUnregisterAsyncEvent {
                         let mut p: nv::NV_ENC_EVENT_PARAMS = std::mem::zeroed();
@@ -434,11 +458,11 @@ impl Drop for NvencEncoder {
                         f(h, slot.bitstream);
                     }
                 }
-                if !slot.registered.is_null() {
-                    if let Some(f) = self.api.nvEncUnregisterResource {
-                        f(h, slot.registered);
-                    }
-                }
+            }
+        }
+        for input in std::mem::take(&mut self.inputs) {
+            if let Some(f) = self.api.nvEncUnregisterResource.filter(|_| !input.registered.is_null()) {
+                unsafe { f(h, input.registered) };
             }
         }
         if let Some(f) = self.api.nvEncDestroyEncoder {
