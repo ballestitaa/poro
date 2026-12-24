@@ -345,6 +345,15 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - `poro.log` anota «la frase superó el umbral pero duró poco» cuando una racha se queda corta.
 - **Sin verificar**: que esto sea lo que le pasaba a la frase «rubén clipea eso» (no hay log del fallo) y si suben los falsos positivos.
 
+## 2.7.0: mejoras de uso
+
+- **Para Discord** usa la versión editada (`discord::share`): si hay recorte o volúmenes cambiados, exporta una copia temporal (`%TEMP%\poro-discord-edit`, pista «Mezcla») y esa es la que reduce y copia. El recorte empieza en el fotograma clave anterior, como al exportar. También desde la biblioteca (clic derecho o Ctrl+C sobre la tarjeta).
+- **Ajustes por clip** (`ediciones.txt`) y **clips sin abrir** (`vistos.txt`; la primera vez, los que ya había no cuentan), junto a `favoritos.txt`. **Volumen general** de escucha en `volumen.txt`.
+- **Mover a otro juego**: cambia el archivo de carpeta, con su `.emb`, favorito y ajustes.
+- **Iniciar con Windows** en Ajustes → Clips: la entrada `Run` de HKCU del instalador, aplicada al momento.
+- **Comprobado**: tests; copia editada con un clip sintético (recorte de 5 a 12 s: 7,03 s y una pista); capturas de la biblioteca, el editor y los ajustes. El test `track_list_add_remove_and_persist` falla a veces en paralelo con los otros de GPU y pasa en serie (`--test-threads=1`).
+- **Sin verificar**: con ratón y teclado, el menú «Mover», Ctrl+C y el volumen general; pegar en Discord; activar y desactivar el arranque y reiniciar Windows (si se desactivó desde el Administrador de tareas, el interruptor seguirá saliendo encendido).
+
 ## 2.6.4: menos gráfica y procesador al grabar, y ajustes de vídeo
 
 - **Issue #1** (ajustes): la resolución no cambiaba (el desplegable escribía en una copia) y el monitor ofrecía siempre 4. Ahora se listan los monitores conectados con su tamaño (`clipmachine_capture::list_monitors`, mismo orden que `monitor`).

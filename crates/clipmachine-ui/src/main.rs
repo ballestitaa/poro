@@ -97,7 +97,39 @@ struct App {
     outputs: Vec<String>,
     /// Tamaño de cada monitor conectado, en el orden de `monitor` en la configuración.
     monitors: Vec<(u32, u32)>,
+    /// Poro está en el arranque de Windows de este usuario.
+    autostart: bool,
     error: Option<String>,
+}
+
+/// «Iniciar Poro con Windows»: la misma entrada `Run` del usuario que escribe el instalador.
+mod autostart {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+
+    const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    const NAME: PCWSTR = w!("Poro");
+
+    pub fn is_on() -> bool {
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, NAME, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
+    }
+
+    pub fn set(on: bool) -> Result<(), String> {
+        let result = if on {
+            let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("poro.exe")));
+            let exe = exe.filter(|p| p.is_file()).ok_or("no se encontró poro.exe junto a los ajustes")?;
+            let value: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
+            unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, NAME, REG_SZ.0, Some(value.as_ptr().cast()), (value.len() * 2) as u32) }
+        } else {
+            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, NAME) }
+        };
+        if result == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("Windows no dejó cambiar el arranque (error {})", result.0))
+        }
+    }
 }
 
 fn running_exes() -> Vec<String> {
@@ -141,6 +173,7 @@ impl App {
             mics: clipmachine_audio::list_devices(TrackKind::Microphone),
             outputs: clipmachine_audio::list_devices(TrackKind::System),
             monitors: clipmachine_capture::list_monitors(),
+            autostart: autostart::is_on(),
             error: None,
         }
     }
@@ -454,6 +487,17 @@ impl eframe::App for App {
                                 });
                             }
                             ui.label(RichText::new("Se aplica al abrir Poro y cada vez que se guarda un clip.").size(12.0).color(MUTED));
+                        });
+                        card(ui, "Arranque", "Para no tener que abrir Poro antes de jugar", |ui| {
+                            let mut on = self.autostart;
+                            toggle(ui, &mut on, "Iniciar Poro con Windows");
+                            if on != self.autostart {
+                                match autostart::set(on) {
+                                    Ok(()) => (self.autostart, self.error) = (on, None),
+                                    Err(e) => self.error = Some(e),
+                                }
+                            }
+                            ui.label(RichText::new("Se aplica al momento, sin pulsar Guardar.").size(12.0).color(MUTED));
                         });
                     }
                     Section::Voice => {

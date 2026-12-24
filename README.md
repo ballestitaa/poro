@@ -64,8 +64,11 @@ Poro comprueba en GitHub si hay una versión nueva al abrir el hub y cada 6 hora
 
 - **Sensibilidad de la voz** (ajustes → Voz): un slider con un medidor en vivo de lo que oye el detector.
 - **Espacio en disco** (ajustes → Clips): tope en GB y/o días; lo más antiguo va a la papelera y los favoritos nunca se borran.
-- **Copiar para Discord** (detalle de un clip): deja el clip en el portapapeles, reducido a menos de 10 MB si hace falta (necesita [ffmpeg](https://ffmpeg.org/) instalado, por ejemplo con `winget install Gyan.FFmpeg`).
+- **Copiar para Discord** (detalle de un clip, clic derecho en la biblioteca o Ctrl+C): deja el clip en el portapapeles, con tu recorte y tus volúmenes si los has cambiado (no hace falta exportarlo antes) y reducido a menos de 10 MB si hace falta (necesita [ffmpeg](https://ffmpeg.org/) instalado, por ejemplo con `winget install Gyan.FFmpeg`).
 - **Fue correcto / Fue un falso positivo** (detalle de un clip guardado por voz): la frase personalizada se reentrena sola con tu respuesta y solo cambia si sigue reconociendo tus tomas.
+- **Iniciar con Windows** (ajustes → Clips → Arranque).
+- **Mover a otro juego** (clic derecho en un clip, o «Mover a…» con varios marcados).
+- Los clips sin abrir llevan la marca **Nuevo**; el editor **recuerda** el recorte y los volúmenes de cada clip y tiene un **volumen general** de escucha que no cambia el clip.
 - **Carátulas**: el hub busca la carátula de cada juego por su nombre en Steam, la App Store y Wikipedia (sin cuenta ni clave; solo se envía el nombre del juego) y la guarda en `caratulas\`. Clic derecho sobre un juego para elegir otra imagen o buscarla otra vez.
 - **Atajos del editor**: espacio, flechas, `,` y `.` (fotograma a fotograma), `I`/`O` (recorte), `F` (pantalla completa), `C` (copiar la imagen), `M` (silencio), Re Pág/Av Pág (clip anterior o siguiente) y Supr.
 - **Poro gigante**: broma activada por defecto; al guardar un clip, un poro ocupa la pantalla segundo y medio. Se quita en ajustes → Acerca de → Broma (`giant_poro` en `config.toml`).

@@ -84,6 +84,8 @@ pub struct Shared {
     pub tracks: Vec<Vec<f32>>,
     /// Ganancia efectiva (ya con mute/solo) de cada pista, bits de f32.
     gains: Vec<AtomicU32>,
+    /// Volumen general de escucha (bits de f32); no afecta a lo que se exporta.
+    master: AtomicU32,
     /// Posición en fotogramas de audio.
     pos: AtomicU64,
     seek: AtomicI64,
@@ -95,11 +97,15 @@ impl Shared {
     pub fn new(tracks: Vec<Vec<f32>>) -> Arc<Self> {
         let frames = tracks.iter().map(|t| t.len() as u64 / 2).max().unwrap_or(0);
         let gains = tracks.iter().map(|_| AtomicU32::new(1.0f32.to_bits())).collect();
-        Arc::new(Self { tracks, gains, pos: AtomicU64::new(0), seek: AtomicI64::new(-1), playing: AtomicBool::new(false), frames })
+        Arc::new(Self { tracks, gains, master: AtomicU32::new(1.0f32.to_bits()), pos: AtomicU64::new(0), seek: AtomicI64::new(-1), playing: AtomicBool::new(false), frames })
     }
 
     pub fn set_gain(&self, track: usize, gain: f32) {
         self.gains[track].store(gain.to_bits(), Relaxed);
+    }
+
+    pub fn set_master(&self, volume: f32) {
+        self.master.store(volume.to_bits(), Relaxed);
     }
 
     pub fn position_us(&self) -> u64 {
@@ -132,6 +138,7 @@ impl Shared {
     fn fill(&self, out: &mut [f32], channels: usize, out_rate: u32, fpos: &mut f64) {
         let step = f64::from(RATE) / f64::from(out_rate);
         let gains: Vec<f32> = self.gains.iter().map(|g| f32::from_bits(g.load(Relaxed))).collect();
+        let master = f32::from_bits(self.master.load(Relaxed));
         for frame in out.chunks_mut(channels) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             let i = *fpos as usize;
@@ -150,7 +157,7 @@ impl Shared {
             } else {
                 self.playing.store(false, Relaxed);
             }
-            let (l, r) = (soft_limit(l), soft_limit(r));
+            let (l, r) = (soft_limit(l) * master, soft_limit(r) * master);
             match channels {
                 1 => frame[0] = (l + r) * 0.5,
                 _ => {

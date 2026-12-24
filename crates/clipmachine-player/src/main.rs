@@ -7,6 +7,7 @@
 mod audio;
 mod covers;
 mod discord;
+mod edit;
 mod export;
 mod library;
 mod library_ui;
@@ -161,6 +162,13 @@ struct App {
     pending_delete: Vec<PathBuf>,
     toast: Option<(String, bool, std::time::Instant)>,
     fullscreen: bool,
+    /// Volumen general de escucha (0 a 1) y el que había antes de silenciar.
+    volume: f32,
+    volume_before_mute: f32,
+    /// Ventana «Mover a un juego nuevo»: los clips y el nombre que se está escribiendo.
+    pending_move: Option<(Vec<PathBuf>, String)>,
+    /// Tarjeta bajo el ratón (para Ctrl+C).
+    hovered_clip: Option<PathBuf>,
     /// Captura de un fotograma en marcha.
     still: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
     /// Vista actual (página y juego filtrado) y desde cuándo se muestra, para el fundido de entrada.
@@ -217,17 +225,14 @@ fn load(path: &Path, ctx: &egui::Context) -> Result<Loaded, String> {
 }
 
 impl Loaded {
+    /// Los ajustes de ahora mismo, con el recorte dado.
+    fn edit(&self, trim: Option<(f32, f32)>) -> edit::Edit {
+        let tracks = (0..self.db.len()).map(|i| edit::TrackEdit { db: self.db[i], mute: self.mute[i], solo: self.solo[i] }).collect();
+        edit::Edit { trim, tracks }
+    }
+
     fn effective_gains(&self) -> Vec<f32> {
-        let any_solo = self.solo.iter().any(|&s| s);
-        (0..self.db.len())
-            .map(|i| {
-                if self.mute[i] || (any_solo && !self.solo[i]) {
-                    0.0
-                } else {
-                    db_to_gain(self.db[i])
-                }
-            })
-            .collect()
+        self.edit(None).gains()
     }
 
     fn set_playing(&mut self, play: bool) {
@@ -261,17 +266,27 @@ impl App {
 
     /// Abre un clip en la vista de detalle (reproductor y editor) de esta misma ventana.
     fn open(&mut self, path: &Path, ctx: &egui::Context) {
+        self.remember_edit();
         self.loaded = None;
         self.export_open = false;
         self.export.trim = None;
-        if let Ok(mut d) = self.discord.lock() {
-            *d = DiscordState::Idle;
-        }
         self.fp_message = None;
         self.fp_ask_delete = false;
         match load(path, ctx) {
-            Ok(l) => {
+            Ok(mut l) => {
                 self.error = None;
+                self.lib.mark_seen(path);
+                // Como se dejó la última vez.
+                if let Some(e) = self.lib.edit(path).filter(|e| e.tracks.len() == l.db.len()) {
+                    for (i, t) in e.tracks.iter().enumerate() {
+                        (l.db[i], l.mute[i], l.solo[i]) = (t.db, t.mute, t.solo);
+                    }
+                    self.export.trim = e.trim;
+                    if let Some((a, _)) = e.trim {
+                        l.seek((a * 1e6) as u64);
+                    }
+                }
+                l.shared.set_master(self.volume);
                 self.rename_buf = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -288,7 +303,47 @@ impl App {
         self.page = Page::Detail;
     }
 
+    /// Recuerda cómo está el clip abierto.
+    fn remember_edit(&mut self) {
+        if let Some(l) = &self.loaded {
+            self.lib.set_edit(&l.path, l.edit(self.export.trim));
+        }
+    }
+
+    /// Copia un clip para Discord (con sus ajustes) en un hilo; el resultado sale en un aviso.
+    fn share_to_discord(&mut self, path: &Path, ctx: &egui::Context) {
+        if self.discord.lock().is_ok_and(|s| matches!(*s, DiscordState::Working)) {
+            self.toast("Todavía se está preparando el anterior", true);
+            return;
+        }
+        let edit = match &self.loaded {
+            Some(l) if l.path == path => Some(l.edit(self.export.trim)),
+            _ => self.lib.edit(path).cloned(),
+        };
+        let (state, ctx, path) = (self.discord.clone(), ctx.clone(), path.to_path_buf());
+        if let Ok(mut st) = state.lock() {
+            *st = DiscordState::Working;
+        }
+        self.toast("Preparando para Discord…", false);
+        std::thread::spawn(move || {
+            let result = discord::share(&path, edit.as_ref());
+            if let Ok(mut st) = state.lock() {
+                *st = result.map_or_else(DiscordState::Failed, DiscordState::Done);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(l) = &self.loaded {
+            l.shared.set_master(self.volume);
+        }
+        let _ = std::fs::write(self.exe_dir.join("volumen.txt"), format!("{:.2}", self.volume));
+    }
+
     fn back(&mut self) {
+        self.remember_edit();
         self.loaded = None;
         self.error = None;
         self.page = if self.back_to == Page::Detail {
@@ -301,6 +356,7 @@ impl App {
 
     /// Cambia de página soltando lo que solo vive en la que se deja.
     fn go_to(&mut self, page: Page) {
+        self.remember_edit();
         if page != Page::Voice {
             self.voice = None;
         }
@@ -390,6 +446,7 @@ impl App {
             self.error = Some("Ya existe un clip con ese nombre".into());
             return;
         }
+        self.remember_edit();
         self.loaded = None;
         match std::fs::rename(&old, &new) {
             Ok(()) => {
@@ -852,6 +909,7 @@ enum DetailAction {
     Favorite,
     Export,
     Discord,
+    Volume(f32),
     FalsePositive,
     Correct,
     Reveal,
@@ -1038,7 +1096,7 @@ impl App {
                             }
                             let working = self.discord.lock().is_ok_and(|s| matches!(*s, DiscordState::Working));
                             if action_button(ui, ic::COPY, if working { "Preparando…" } else { "Para Discord" }, 142.0, Kind::Normal)
-                                .on_hover_text("Copia el clip en menos de 10 MB para pegarlo con Ctrl+V")
+                                .on_hover_text("Copia el clip, con tu recorte y volúmenes, en menos de 10 MB para pegarlo con Ctrl+V (Ctrl+C)")
                                 .clicked()
                                 && !working
                             {
@@ -1106,7 +1164,18 @@ impl App {
                             if icon_button(ui, ic::CAMERA, TEXT, "Guardar este fotograma como imagen y copiarlo (C)").clicked() {
                                 action = DetailAction::Still;
                             }
-                            icon_button(ui, ic::HELP, MUTED, "Espacio: reproducir\n← / →: 5 s\n, / .: un fotograma\nI / O: recortar\nM: silenciar todo\nF: pantalla completa\nC: capturar imagen\nRe Pág / Av Pág: otro clip\nEsc: volver");
+                            // Volumen general: solo para escuchar, no cambia la copia exportada.
+                            let mut volume = self.volume * 100.0;
+                            if ui.available_width() > 190.0 {
+                                ui.spacing_mut().slider_width = 70.0;
+                                if ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false)).on_hover_text(format!("Volumen al escuchar: {volume:.0} % (no cambia el clip)")).changed() {
+                                    action = DetailAction::Volume(volume / 100.0);
+                                }
+                            }
+                            if icon_button(ui, if self.volume > 0.0 { ic::VOLUME } else { ic::MUTE }, TEXT, "Silenciar la reproducción (no cambia el clip)").clicked() {
+                                action = DetailAction::Volume(if self.volume > 0.0 { 0.0 } else { self.volume_before_mute });
+                            }
+                            icon_button(ui, ic::HELP, MUTED, "Ctrl+C: copiar para Discord\nEspacio: reproducir\n← / →: 5 s\n, / .: un fotograma\nI / O: recortar\nM: silenciar todo\nF: pantalla completa\nC: capturar imagen\nRe Pág / Av Pág: otro clip\nEsc: volver");
                             if let Some(e) = &l.output.error {
                                 ui.label(RichText::new(format!("sin audio: {e}")).color(DANGER).small());
                             }
@@ -1257,6 +1326,10 @@ impl App {
             l.set_playing(p);
         }
         if ctx.memory(|m| m.focused().is_none()) && self.pending_delete.is_empty() && !self.export_open {
+            // Ctrl+C llega como evento de copiar, no como tecla.
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+                action = DetailAction::Discord;
+            }
             let key = |k| ctx.input(|i| i.key_pressed(k));
             if key(egui::Key::F) {
                 action = DetailAction::Fullscreen;
@@ -1310,23 +1383,12 @@ impl App {
                     Err(e) => (format!("No se pudo anotar: {e}"), true),
                 });
             }
-            DetailAction::Discord => {
-                let (state, ctx) = (self.discord.clone(), ctx.clone());
-                let (clip, seconds, tracks) = (path.clone(), l.duration_us as f64 / 1e6, l.names.len());
-                if let Ok(mut st) = state.lock() {
-                    *st = DiscordState::Working;
+            DetailAction::Discord => self.share_to_discord(&path, ctx),
+            DetailAction::Volume(v) => {
+                if v == 0.0 && self.volume > 0.0 {
+                    self.volume_before_mute = self.volume;
                 }
-                std::thread::spawn(move || {
-                    let result = discord::prepare(&clip, seconds, tracks).and_then(|file| {
-                        discord::copy_file_to_clipboard(&file)?;
-                        let mb = std::fs::metadata(&file).map_or(0.0, |m| m.len() as f64 / 1e6);
-                        Ok(format!("Copiado ({mb:.1} MB): pégalo en Discord con Ctrl+V."))
-                    });
-                    if let Ok(mut st) = state.lock() {
-                        *st = result.map_or_else(DiscordState::Failed, DiscordState::Done);
-                    }
-                    ctx.request_repaint();
-                });
+                self.set_volume(v);
             }
             DetailAction::Rename => self.rename_current(ctx),
         }
@@ -1356,6 +1418,10 @@ impl App {
         let finished = self.export.result.lock().ok().and_then(|r| r.clone());
         if finished.is_some() {
             self.export.running = false;
+        }
+        // La copia que se acaba de exportar no es un clip «nuevo».
+        if let Some(Ok(p)) = &finished {
+            self.lib.mark_seen(p);
         }
         let modal = egui::Modal::new("exportar".into()).frame(library_ui::dialog_frame()).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -1540,6 +1606,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
+        // Los ajustes del clip se guardan al soltar el ratón, no en cada paso de un deslizador.
+        if !ctx.input(|i| i.pointer.any_down()) {
+            self.remember_edit();
+        }
         self.poll_retrain(ctx);
         if !self.fullscreen {
             self.sidebar(ctx);
@@ -1556,6 +1626,7 @@ impl eframe::App for App {
         self.poll_still(ctx);
         self.export_window(ctx);
         self.delete_dialog(ctx);
+        self.move_dialog(ctx);
         self.show_toast(ctx);
     }
 }
@@ -1642,7 +1713,12 @@ fn main() -> eframe::Result {
             let update_state = Arc::new(Mutex::new(UpdateState::None));
             spawn_update_check(update_state.clone(), cc.egui_ctx.clone());
             let layout = library_ui::View::load(&dir);
+            let volume = std::fs::read_to_string(dir.join("volumen.txt")).ok().and_then(|t| t.trim().parse::<f32>().ok()).map_or(1.0, |v| v.clamp(0.0, 1.0));
             let mut app = App {
+                volume,
+                volume_before_mute: if volume > 0.0 { volume } else { 1.0 },
+                pending_move: None,
+                hovered_clip: None,
                 covers: {
                     let ctx = cc.egui_ctx.clone();
                     covers::Covers::new(&dir, move || ctx.request_repaint())

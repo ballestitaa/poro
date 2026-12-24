@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use eframe::egui;
 
+use crate::edit::Edit;
 use crate::video;
 
 /// Ancho máximo de las miniaturas guardadas.
@@ -36,6 +37,14 @@ pub struct Library {
     pub clips: Vec<Clip>,
     favorites: HashSet<String>,
     favorites_file: PathBuf,
+    /// Clips ya abiertos; los demás llevan la marca «Nuevo».
+    seen: HashSet<String>,
+    seen_file: PathBuf,
+    /// Sin `vistos.txt` (primera vez), lo que ya había no cuenta como nuevo.
+    seed_seen: bool,
+    /// Recorte y volúmenes de cada clip.
+    edits: HashMap<String, Edit>,
+    edits_file: PathBuf,
     jobs: Sender<(PathBuf, u64)>,
     done: Receiver<Done>,
 }
@@ -186,6 +195,16 @@ impl Library {
                     .collect()
             })
             .unwrap_or_default();
+        let seen_file = state_dir.join("vistos.txt");
+        let seen_text = fs::read_to_string(&seen_file);
+        let seed_seen = seen_text.is_err();
+        let seen = seen_text.unwrap_or_default().lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        let edits_file = state_dir.join("ediciones.txt");
+        let edits = fs::read_to_string(&edits_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t').and_then(|(key, rest)| Some((key.to_string(), Edit::parse(rest)?))))
+            .collect();
         let (jobs_tx, jobs_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let cache_dir = Some(state_dir.join("miniaturas"));
@@ -197,6 +216,11 @@ impl Library {
             clips: Vec::new(),
             favorites,
             favorites_file,
+            seen,
+            seen_file,
+            seed_seen,
+            edits,
+            edits_file,
             jobs: jobs_tx,
             done: done_rx,
         }
@@ -238,12 +262,81 @@ impl Library {
         let _ = fs::write(&self.favorites_file, text);
     }
 
-    /// Un clip cambió de nombre: el favorito lo sigue.
+    /// Un clip cambió de nombre o de carpeta: el favorito, la marca de visto y los ajustes lo siguen.
     pub fn moved(&mut self, from: &Path, to: &Path) {
-        if self.favorites.remove(&path_key(from)) {
-            self.favorites.insert(path_key(to));
+        let (from, to) = (path_key(from), path_key(to));
+        if self.favorites.remove(&from) {
+            self.favorites.insert(to.clone());
             self.save_favorites();
         }
+        if self.seen.remove(&from) {
+            self.seen.insert(to.clone());
+            self.save_seen();
+        }
+        if let Some(e) = self.edits.remove(&from) {
+            self.edits.insert(to, e);
+            self.save_edits();
+        }
+    }
+
+    pub fn is_new(&self, p: &Path) -> bool {
+        !self.seen.contains(&path_key(p))
+    }
+
+    pub fn mark_seen(&mut self, p: &Path) {
+        if self.seen.insert(path_key(p)) {
+            self.save_seen();
+        }
+    }
+
+    fn save_seen(&self) {
+        let mut lines: Vec<&str> = self.seen.iter().map(String::as_str).collect();
+        lines.sort_unstable();
+        let _ = fs::write(&self.seen_file, lines.join("\n"));
+    }
+
+    pub fn edit(&self, p: &Path) -> Option<&Edit> {
+        self.edits.get(&path_key(p))
+    }
+
+    /// Recuerda los ajustes de un clip (o los olvida si vuelve a estar como el original).
+    pub fn set_edit(&mut self, p: &Path, edit: Edit) {
+        let key = path_key(p);
+        let changed = if edit.is_default() {
+            self.edits.remove(&key).is_some()
+        } else if self.edits.get(&key) == Some(&edit) {
+            false
+        } else {
+            self.edits.insert(key, edit);
+            true
+        };
+        if changed {
+            self.save_edits();
+        }
+    }
+
+    fn save_edits(&self) {
+        let mut lines: Vec<String> = self.edits.iter().map(|(k, e)| format!("{k}\t{}", e.to_text())).collect();
+        lines.sort();
+        let _ = fs::write(&self.edits_file, lines.join("\n"));
+    }
+
+    /// Mueve un clip a la carpeta de otro juego (con la ventana del disparo por voz, si la tiene).
+    pub fn move_to_game(&mut self, path: &Path, game: &str) -> Result<PathBuf, String> {
+        let folder = game_folder(game).ok_or("ese nombre de juego no vale")?;
+        let dir = if folder.is_empty() { self.root.clone() } else { self.root.join(folder) };
+        let new = dir.join(path.file_name().ok_or("el clip no tiene nombre")?);
+        if path_key(&new) == path_key(path) {
+            return Ok(new);
+        }
+        if new.exists() {
+            return Err("ya hay un clip con ese nombre en ese juego".into());
+        }
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::rename(path, &new).map_err(|e| e.to_string())?;
+        let _ = fs::rename(path.with_extension("emb"), new.with_extension("emb"));
+        self.moved(path, &new);
+        Ok(new)
     }
 
     /// Vuelve a leer la carpeta: añade clips nuevos, quita los borrados y pide miniaturas.
@@ -302,6 +395,10 @@ impl Library {
             self.clips.push(clip);
         }
         self.clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
+        if std::mem::take(&mut self.seed_seen) {
+            self.seen.extend(self.clips.iter().map(|c| path_key(&c.path)));
+            self.save_seen();
+        }
     }
 
     /// Recoge las miniaturas terminadas. Devuelve `true` si llegó alguna.
@@ -346,6 +443,18 @@ impl Library {
 
     pub fn total_size(&self) -> u64 {
         self.clips.iter().map(|c| c.size).sum()
+    }
+}
+
+/// Carpeta (dentro de la de clips) que corresponde a un juego; vacía es la raíz. `None` si el
+/// nombre no sirve como carpeta.
+pub fn game_folder(game: &str) -> Option<String> {
+    let clean: String = game.chars().filter(|c| !"\\/:*?\"<>|".contains(*c) && !c.is_control()).collect();
+    match clean.trim().trim_end_matches(['.', ' ']) {
+        "" => None,
+        NO_GAME => Some(String::new()),
+        "Escritorio" => Some("Desktop".into()),
+        other => Some(other.to_string()),
     }
 }
 
@@ -455,6 +564,33 @@ mod tests {
             a,
             cache_key(Path::new("C:/Clips/a.mp4"), 10, t + Duration::from_secs(1))
         );
+    }
+
+    #[test]
+    fn moving_a_clip_keeps_its_marks_and_old_clips_are_not_new() {
+        let dir = std::env::temp_dir().join(format!("poro_move_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Desktop")).unwrap();
+        let old = dir.join("Desktop").join("a.mp4");
+        fs::write(&old, b"x").unwrap();
+        fs::write(old.with_extension("emb"), b"x").unwrap();
+        let mut lib = Library::new(dir.clone(), &dir, || {});
+        lib.rescan();
+        assert!(!lib.is_new(&old));
+        fs::write(dir.join("b.mp4"), b"x").unwrap();
+        lib.rescan();
+        assert!(lib.is_new(&dir.join("b.mp4")));
+        lib.toggle_favorite(&old);
+        lib.set_edit(&old, Edit { trim: Some((1.0, 2.0)), tracks: Vec::new() });
+        let new = lib.move_to_game(&old, "Roblox").unwrap();
+        assert_eq!(new, dir.join("Roblox").join("a.mp4"));
+        assert!(new.exists() && new.with_extension("emb").exists() && !old.exists());
+        // Todo sigue al clip, también al reabrir la biblioteca.
+        let again = Library::new(dir.clone(), &dir, || {});
+        assert!(again.is_favorite(&new) && !again.is_new(&new) && again.edit(&new).is_some());
+        assert_eq!(game_folder("Escritorio").as_deref(), Some("Desktop"));
+        assert_eq!(game_folder(" ../ "), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

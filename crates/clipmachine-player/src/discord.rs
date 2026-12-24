@@ -5,10 +5,13 @@
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicU32;
 
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+
+use crate::edit::Edit;
 
 /// Por debajo de esto se copia el original tal cual (el límite de Discord son 10 MB).
 const COPY_AS_IS_BYTES: u64 = 9_500_000;
@@ -140,6 +143,42 @@ pub fn prepare(input: &Path, duration_s: f64, audio_tracks: usize) -> Result<Pat
         }
     }
     Err("no se consiguió reducir el clip por debajo de 10 MB".into())
+}
+
+/// Copia el clip para Discord. Si tiene recorte o volúmenes cambiados, se copia esa versión
+/// (sin tocar el original ni pedir dónde guardarla). Devuelve el aviso para el usuario.
+pub fn share(path: &Path, edit: Option<&Edit>) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("no se pudo leer el clip: {e}"))?;
+    let mut clip = crate::mp4::parse(&bytes)?;
+    drop(bytes);
+    let mut source = path.to_path_buf();
+    // Un recuerdo con otro número de pistas no es de este clip.
+    let edit = edit.filter(|e| e.tracks.len() == clip.audio.len() && e.changes_clip());
+    if let Some(edit) = edit {
+        source = render(path, &clip, edit)?;
+        let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
+        clip = crate::mp4::parse(&bytes)?;
+    }
+    let file = prepare(&source, clip.duration_us() as f64 / 1e6, clip.audio.len())?;
+    copy_file_to_clipboard(&file)?;
+    let mb = std::fs::metadata(&file).map_or(0.0, |m| m.len() as f64 / 1e6);
+    let what = if edit.is_some() { "Copiada tu versión editada" } else { "Copiado" };
+    Ok(format!("{what} ({mb:.1} MB): pégalo en Discord con Ctrl+V."))
+}
+
+/// Escribe en la carpeta temporal la versión editada, con una sola pista ya mezclada.
+fn render(path: &Path, clip: &crate::mp4::Mp4Clip, edit: &Edit) -> Result<PathBuf, String> {
+    let names: Vec<String> = clip.audio.iter().map(|t| t.name.clone()).collect();
+    let tracks = clip.audio.iter().map(|t| crate::audio::decode(&t.packets)).collect::<Result<Vec<_>, _>>()?;
+    let dir = std::env::temp_dir().join("poro-discord-edit");
+    // Fuera las copias de veces anteriores.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "clip".into());
+    let out = dir.join(format!("{stem}_editado.mp4"));
+    let range = edit.trim.map_or((0, u64::MAX), |(a, b)| ((a * 1e6) as u64, (b * 1e6) as u64));
+    crate::export::export(clip, &names, &tracks, &edit.gains(), false, range, &out, &AtomicU32::new(0))?;
+    Ok(out)
 }
 
 /// Pone el archivo en el portapapeles como una lista de archivos (`CF_HDROP`), igual que al copiarlo en el Explorador.

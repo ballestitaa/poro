@@ -127,17 +127,25 @@ enum CardAction {
     Select,
     Reveal,
     Delete,
+    Discord,
+    Move(String),
+    /// Pedir el nombre de un juego que aún no existe.
+    MoveNew,
+    Hover,
 }
 
-struct CardState {
+struct CardState<'a> {
     favorite: bool,
+    new: bool,
+    /// Juegos a los que se puede mover.
+    games: &'a [String],
     selected: bool,
     /// Hay algo seleccionado: el clic marca en vez de abrir.
     selecting: bool,
 }
 
 /// Tarjeta de un clip: miniatura a sangre, duración, estrella, casilla, nombre y datos.
-fn clip_card(ui: &mut egui::Ui, clip: &Clip, state: &CardState, w: f32, index: usize) -> Option<CardAction> {
+fn clip_card(ui: &mut egui::Ui, clip: &Clip, state: &CardState<'_>, w: f32, index: usize) -> Option<CardAction> {
     let thumb_h = w * 9.0 / 16.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, thumb_h + 62.0), egui::Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -188,6 +196,14 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, state: &CardState, w: f32, index: u
         painter.galley(badge.center() - galley.size() / 2.0, galley, Color32::WHITE);
     }
 
+    if state.new {
+        let galley = painter.layout_no_wrap("Nuevo".to_string(), bold_font(11.5), ON_ACCENT);
+        let size = galley.size() + egui::vec2(14.0, 6.0);
+        let badge = egui::Rect::from_min_size(egui::pos2(thumb.min.x + 10.0, thumb.max.y - size.y - 10.0), size);
+        painter.rect_filled(badge, 7.0, ACCENT);
+        painter.galley(badge.center() - galley.size() / 2.0, galley, ON_ACCENT);
+    }
+
     // Estrella y casilla: fijas si están puestas; si no, solo al pasar el ratón.
     let round = |center: egui::Pos2, name: &str| {
         let r = ui.interact(egui::Rect::from_center_size(center, egui::vec2(32.0, 32.0)), ui.id().with((name, &clip.path)), egui::Sense::click());
@@ -231,6 +247,8 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, state: &CardState, w: f32, index: u
     } else if resp.clicked() {
         let ctrl = ui.input(|i| i.modifiers.command);
         action = Some(if state.selecting || ctrl { CardAction::Select } else { CardAction::Open });
+    } else if hovered {
+        action = Some(CardAction::Hover);
     }
     resp.context_menu(|ui| {
         ui.set_min_width(190.0);
@@ -243,11 +261,37 @@ fn clip_card(ui: &mut egui::Ui, clip: &Clip, state: &CardState, w: f32, index: u
         item(ui, "Abrir en el editor", CardAction::Open);
         item(ui, if state.favorite { "Quitar de favoritos" } else { "Añadir a favoritos" }, CardAction::Favorite);
         item(ui, if state.selected { "Quitar de la selección" } else { "Seleccionar" }, CardAction::Select);
+        item(ui, "Copiar para Discord  (Ctrl+C)", CardAction::Discord);
         item(ui, "Mostrar en la carpeta", CardAction::Reveal);
+        let mut move_to = None;
+        ui.menu_button("Mover a otro juego", |ui| move_to = move_menu(ui, state.games, Some(&clip.game)));
         ui.separator();
         item(ui, "Eliminar…", CardAction::Delete);
+        if let Some(to) = move_to {
+            action = Some(to.map_or(CardAction::MoveNew, CardAction::Move));
+        }
     });
     action
+}
+
+/// Lista de juegos a los que mover. `Some(None)` es «uno nuevo».
+fn move_menu(ui: &mut egui::Ui, games: &[String], current: Option<&str>) -> Option<Option<String>> {
+    let mut out = None;
+    ui.set_min_width(190.0);
+    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+        for g in games.iter().filter(|g| Some(g.as_str()) != current) {
+            if ui.button(display_name(g)).clicked() {
+                out = Some(Some(g.clone()));
+                ui.close();
+            }
+        }
+    });
+    ui.separator();
+    if ui.button("Otro juego…").clicked() {
+        out = Some(None);
+        ui.close();
+    }
+    out
 }
 
 /// Fila de la barra lateral: icono, texto y, si hace falta, un número a la derecha.
@@ -567,6 +611,8 @@ impl App {
         };
         let fade = self.fade;
         let visible = self.visible_clips();
+        let games = self.move_targets();
+        let mut hovered = None;
         let show_hero = self.page == Page::Library && self.game_filter.is_none() && self.search.trim().is_empty();
 
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(egui::Margin { left: 26, right: 12, top: 0, bottom: 0 })).show(ctx, |ui| {
@@ -641,9 +687,11 @@ impl App {
                             for &i in row {
                                 let c = &self.lib.clips[i];
                                 n += 1;
-                                let state = CardState { favorite: self.lib.is_favorite(&c.path), selected: self.selection.contains(&c.path), selecting: !self.selection.is_empty() };
-                                if let Some(a) = clip_card(ui, c, &state, w, n) {
-                                    action = Some((c.path.clone(), a));
+                                let state = CardState { new: self.lib.is_new(&c.path), games: &games, favorite: self.lib.is_favorite(&c.path), selected: self.selection.contains(&c.path), selecting: !self.selection.is_empty() };
+                                match clip_card(ui, c, &state, w, n) {
+                                    Some(CardAction::Hover) => hovered = Some(c.path.clone()),
+                                    Some(a) => action = Some((c.path.clone(), a)),
+                                    None => {}
                                 }
                             }
                         });
@@ -656,7 +704,22 @@ impl App {
             });
         });
 
-        if ctx.memory(|m| m.focused().is_none()) && self.pending_delete.is_empty() {
+        self.hovered_clip = hovered;
+        if ctx.memory(|m| m.focused().is_none()) && self.pending_delete.is_empty() && self.pending_move.is_none() {
+            // Ctrl+C copia el clip marcado o, sin selección, el que está bajo el ratón.
+            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+                let target = match self.selection.len() {
+                    0 => self.hovered_clip.clone(),
+                    1 => self.selection.iter().next().cloned(),
+                    _ => {
+                        self.toast("Para Discord, marca un solo clip", true);
+                        None
+                    }
+                };
+                if let Some(p) = target {
+                    self.share_to_discord(&p, ctx);
+                }
+            }
             if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
                 self.selection = visible.iter().map(|&i| self.lib.clips[i].path.clone()).collect();
             }
@@ -672,12 +735,15 @@ impl App {
             Some((p, CardAction::Favorite)) => self.lib.toggle_favorite(&p),
             Some((p, CardAction::Reveal)) => reveal(&p),
             Some((p, CardAction::Delete)) => self.pending_delete = vec![p],
+            Some((p, CardAction::Discord)) => self.share_to_discord(&p, ctx),
+            Some((p, CardAction::Move(game))) => self.move_clips(&[p], &game),
+            Some((p, CardAction::MoveNew)) => self.pending_move = Some((vec![p], String::new())),
             // Un segundo clic quita la marca.
             Some((p, CardAction::Select)) if self.selection.remove(&p) => {}
             Some((p, CardAction::Select)) => {
                 self.selection.insert(p);
             }
-            None => {}
+            Some((_, CardAction::Hover)) | None => {}
         }
         self.apply_cover(cover_action);
         self.selection_bar(ctx);
@@ -696,6 +762,8 @@ impl App {
         }
         let bytes: u64 = self.lib.clips.iter().filter(|c| self.selection.contains(&c.path)).map(|c| c.size).sum();
         let n = self.selection.len();
+        let games = self.move_targets();
+        let mut move_to = None;
         egui::Area::new("seleccion".into()).anchor(egui::Align2::CENTER_BOTTOM, [118.0, -20.0]).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::new()
                 .fill(SELECTED)
@@ -715,6 +783,7 @@ impl App {
                                 }
                             }
                         }
+                        ui.menu_button("Mover a…", |ui| move_to = move_menu(ui, &games, None));
                         if action_button(ui, ic::DELETE, "Eliminar", 116.0, Kind::Danger).clicked() {
                             self.pending_delete = self.selection.iter().cloned().collect();
                         }
@@ -724,6 +793,80 @@ impl App {
                     });
                 });
         });
+        if let Some(to) = move_to {
+            let paths: Vec<PathBuf> = self.selection.iter().cloned().collect();
+            match to {
+                Some(game) => self.move_clips(&paths, &game),
+                None => self.pending_move = Some((paths, String::new())),
+            }
+        }
+    }
+
+    /// Juegos a los que se puede mover un clip: los que ya tienen clips y siempre el escritorio.
+    fn move_targets(&self) -> Vec<String> {
+        let mut games: Vec<String> = self.lib.games().into_iter().map(|(g, _)| g).filter(|g| g != library::NO_GAME).collect();
+        if !games.iter().any(|g| g == "Escritorio") {
+            games.push("Escritorio".into());
+        }
+        games
+    }
+
+    fn move_clips(&mut self, paths: &[PathBuf], game: &str) {
+        let (mut moved, mut error) = (0, None);
+        for p in paths {
+            match self.lib.move_to_game(p, game) {
+                Ok(_) => {
+                    moved += 1;
+                    self.selection.remove(p);
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+        self.lib.rescan();
+        // Si el juego que se estaba viendo se queda vacío, se vuelve a la biblioteca.
+        if self.game_filter.as_ref().is_some_and(|f| !self.lib.clips.iter().any(|c| c.game == *f)) {
+            self.game_filter = None;
+        }
+        match error {
+            Some(e) => self.toast(&format!("No se pudo mover: {e}"), true),
+            None => {
+                let what = if moved == 1 { "Clip movido".to_string() } else { format!("{moved} clips movidos") };
+                self.toast(&format!("{what} a {}", display_name(game)), false);
+            }
+        }
+    }
+
+    /// Pide el nombre de un juego que todavía no tiene clips.
+    pub fn move_dialog(&mut self, ctx: &egui::Context) {
+        let Some((_, name)) = &mut self.pending_move else { return };
+        let (mut accept, mut close) = (false, false);
+        let modal = egui::Modal::new("mover".into()).frame(dialog_frame()).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(bold("Mover a otro juego", 19.0).color(Color32::WHITE));
+            ui.add_space(4.0);
+            let field = ui.add(egui::TextEdit::singleline(name).hint_text("Nombre del juego").desired_width(f32::INFINITY).margin(egui::vec2(10.0, 8.0)));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !field.has_focus() && !enter {
+                field.request_focus();
+            }
+            ui.add_space(14.0);
+            let valid = library::game_folder(name).is_some();
+            ui.horizontal(|ui| {
+                if action_button(ui, ic::FOLDER, "Mover", 186.0, Kind::Primary).clicked() || enter {
+                    accept = valid;
+                }
+                if action_button(ui, "", "Cancelar", 186.0, Kind::Normal).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if accept {
+            if let Some((paths, name)) = self.pending_move.take() {
+                self.move_clips(&paths, name.trim());
+            }
+        } else if close || modal.should_close() {
+            self.pending_move = None;
+        }
     }
 
     /// Pregunta antes de mandar clips a la papelera. Los favoritos se quedan siempre.

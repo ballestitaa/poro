@@ -57,6 +57,8 @@ pub mod ic {
     pub const CLOCK: &str = "\u{E823}";
     pub const HELP: &str = "\u{E897}";
     pub const INFO: &str = "\u{E946}";
+    pub const VOLUME: &str = "\u{E767}";
+    pub const MUTE: &str = "\u{E74F}";
 }
 
 const LOGO: &[u8] = include_bytes!("../../../assets/poro.png");
