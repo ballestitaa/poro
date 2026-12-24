@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, FontFamily, FontId, RichText, Stroke};
+use poro_look::Look;
 
 pub const BG: Color32 = Color32::from_rgb(11, 15, 22);
 pub const PANEL: Color32 = Color32::from_rgb(18, 25, 35);
@@ -59,38 +60,24 @@ pub mod ic {
     pub const INFO: &str = "\u{E946}";
     pub const VOLUME: &str = "\u{E767}";
     pub const MUTE: &str = "\u{E74F}";
+    pub const PALETTE: &str = "\u{E790}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const DICE: &str = "\u{E8B1}";
 }
 
-const LOGO: &[u8] = include_bytes!("../../../assets/poro.png");
-/// El poro asomado (recortado de la tarjeta de aviso), para apoyarlo en un borde.
-const PEEK: &[u8] = include_bytes!("../../../assets/poro_asomado.png");
-
-/// Logo del poro (PNG RGBA de 256x256, ya recortado en círculo) decodificado.
-pub fn logo_rgba() -> (Vec<u8>, u32, u32) {
-    decode(LOGO)
+/// Logo redondo del poro con el aspecto del usuario.
+pub fn logo_texture(ctx: &egui::Context, look: &Look) -> egui::TextureHandle {
+    look_texture(ctx, "poro-logo", &poro_look::logo(look, 256))
 }
 
-fn decode(bytes: &'static [u8]) -> (Vec<u8>, u32, u32) {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().expect("logo válido");
-    let mut buf = vec![0; reader.output_buffer_size().expect("tamaño del logo")];
-    let info = reader.next_frame(&mut buf).expect("logo válido");
-    buf.truncate(info.buffer_size());
-    (buf, info.width, info.height)
+/// El poro asomado, para apoyarlo en un borde.
+pub fn peek_texture(ctx: &egui::Context, look: &Look) -> egui::TextureHandle {
+    look_texture(ctx, "poro-asomado", &poro_look::poro(look, 1.0))
 }
 
-pub fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let (rgba, w, h) = logo_rgba();
-    ctx.load_texture(
-        "poro-logo",
-        egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
-        egui::TextureOptions::LINEAR,
-    )
-}
-
-pub fn peek_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    let (rgba, w, h) = decode(PEEK);
+pub fn look_texture(ctx: &egui::Context, name: &str, img: &poro_look::Image) -> egui::TextureHandle {
     let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-    ctx.load_texture("poro-asomado", egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba), options)
+    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([img.w, img.h], &img.rgba), options)
 }
 
 /// Degradado en diagonal (de `HERO_A` a `HERO_B`) para las cabeceras destacadas.
@@ -112,9 +99,9 @@ pub fn paint_texture(p: &egui::Painter, tex: &egui::TextureHandle, rect: egui::R
 
 pub const FULL_UV: egui::Rect = egui::Rect { min: egui::pos2(0.0, 0.0), max: egui::pos2(1.0, 1.0) };
 
-pub fn window_icon() -> egui::IconData {
-    let (rgba, width, height) = logo_rgba();
-    egui::IconData { rgba, width, height }
+pub fn window_icon(look: &Look) -> egui::IconData {
+    let logo = poro_look::logo(look, 256);
+    egui::IconData { width: logo.w as u32, height: logo.h as u32, rgba: logo.rgba }
 }
 
 /// Pinta el logo redondo en `rect`.

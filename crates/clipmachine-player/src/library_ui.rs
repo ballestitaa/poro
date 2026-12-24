@@ -384,9 +384,12 @@ impl App {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.horizontal(|ui| {
-                    let (logo, r) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                    let (logo, r) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                     let size = 36.0 + 4.0 * anim(ctx, "logo-hover", r.hovered(), 0.18);
                     paint_logo(ui.painter(), &self.logo, egui::Rect::from_center_size(logo.center(), egui::Vec2::splat(size)));
+                    if r.on_hover_text("Personaliza tu poro").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        go = Some((Page::Look, None));
+                    }
                     ui.label(bold("Poro", 21.0).color(Color32::WHITE));
                     ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(12.0).color(MUTED));
                 });
@@ -420,6 +423,9 @@ impl App {
                 let doubts = self.status.doubts;
                 if nav_row(ui, ic::MIC, "Tu voz", (doubts > 0).then_some(doubts), true, here == Page::Voice) {
                     go = Some((Page::Voice, None));
+                }
+                if nav_row(ui, ic::PALETTE, "Tu poro", None, false, here == Page::Look) {
+                    go = Some((Page::Look, None));
                 }
                 section_label(ui, "JUEGOS");
                 egui::ScrollArea::vertical().max_height((ui.available_height() - 158.0).max(60.0)).auto_shrink([false, false]).show(ui, |ui| {
@@ -556,10 +562,15 @@ impl App {
         paint_texture(&p, &self.hero, rect, 18.0, FULL_UV);
         // El poro se asoma por el borde de abajo y sube un poco al acercar el ratón.
         let up = anim(ui.ctx(), "poro-asomado", ui.rect_contains_pointer(rect), 0.35);
-        let h = 146.0;
-        let w = h * self.peek.size_vec2().x / self.peek.size_vec2().y;
-        let poro = egui::Rect::from_min_size(egui::pos2(rect.max.x - w - 34.0, rect.max.y - h + 18.0 * (1.0 - up)), egui::vec2(w, h));
+        // Con un sombrero alto se encoge lo justo para que quepa entero.
+        let size = self.peek.size_vec2() * (0.4_f32).min(160.0 / self.peek.size_vec2().y);
+        let sink = 18.0 * (1.0 - up) * ((rect.height() - size.y) / 18.0).clamp(0.3, 1.0);
+        let poro = egui::Rect::from_min_size(egui::pos2(rect.max.x - size.x - 34.0, rect.max.y - size.y + sink), size);
         p.with_clip_rect(rect.intersect(p.clip_rect())).image(self.peek.id(), poro, FULL_UV, Color32::WHITE);
+
+        if ui.interact(poro.intersect(rect), ui.id().with("vestir-poro"), egui::Sense::click()).on_hover_text("Personaliza tu poro").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.go_to(Page::Look);
+        }
 
         let on = self.status.tray_running;
         let x = rect.min.x + 28.0;

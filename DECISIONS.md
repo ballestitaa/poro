@@ -164,3 +164,9 @@ Registro conciso de las elecciones de arquitectura, librerías y APIs, junto con
 - **Decisión**: con una tarjeta NVIDIA se sigue usando NVENC directo; con cualquier otra, el MFT H.264 por hardware de Media Foundation del mismo adaptador (`clipmachine-nvenc/src/mf.rs`), sobre las mismas texturas NV12 en VRAM.
 - **Por qué**: lo instala el propio controlador, no añade dependencias y sirve para AMD e Intel con un solo camino. Integrar el SDK AMF de AMD exigiría bindings C++ propios y solo cubriría AMD.
 - **Costes**: sus eventos no son un `HANDLE`, así que los paquetes se recogen una vez por tick (unos 16 ms de latencia a 60 fps, sin efecto en el clip). Cada controlador admite un subconjunto de los ajustes de `ICodecAPI`.
+
+## ADR-021: El poro personalizado se dibuja en código sobre el dibujo original
+
+- **Decisión**: el pelo, las pinturas y la tela se tiñen píxel a píxel conservando el sombreado de `poro_asomado.png`; sombreros y complementos son trazados vectoriales que rasteriza `tiny-skia`. El aspecto va en `aspecto.toml`, aparte de `config.toml`.
+- **Por qué**: con imágenes ya hechas harían falta cientos de combinaciones o una capa por pieza y color; así cada pieza admite cualquier color y se ve nítida a cualquier tamaño. El archivo aparte evita que cambiar de sombrero reinicie la grabación.
+- **Costes**: una dependencia más (`tiny-skia`, Rust puro) y las piezas nuevas se dibujan escribiendo coordenadas.

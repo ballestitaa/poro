@@ -8,6 +8,7 @@ clipmachine-audio.workspace = true
 clipmachine-core.workspace = true
 clipmachine-muxer.workspace = true
 clipmachine-voice.workspace = true
+poro-look.workspace = true
 cpal = "0.15"
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 png = { version = "0.18", default-features = false }

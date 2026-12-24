@@ -763,12 +763,13 @@ fn main() -> eframe::Result {
     // Para leer los monitores en píxeles reales.
     clipmachine_capture::init_process_dpi_awareness();
     let path = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| "config.toml".into());
+    let look = poro_look::Look::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Poro — Ajustes")
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([900.0, 560.0])
-            .with_icon(window_icon()),
+            .with_icon(window_icon(&look)),
         ..Default::default()
     };
     eframe::run_native(
@@ -777,7 +778,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::setup(&cc.egui_ctx);
             cc.egui_ctx.style_mut(|s| s.spacing.slider_width = 220.0);
-            Ok(Box::new(App::new(path, logo_texture(&cc.egui_ctx))))
+            Ok(Box::new(App::new(path, logo_texture(&cc.egui_ctx, &look))))
         }),
     )
 }

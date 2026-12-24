@@ -10,6 +10,7 @@ Grabador de clips para Windows 11 al estilo Medal, pero local y ligero: mantiene
 - **Carpeta por juego**: los clips van a `Videos\Poro\<juego>\` o a `Videos\Poro\Desktop\`.
 - **Aviso de clip guardado** (tarjeta con el poro arriba a la derecha y un sonido), que también sale en tus grabaciones.
 - **Hub de clips** (`poro-hub.exe`): biblioteca con miniaturas ordenadas por juego, búsqueda, **favoritos** con su propia pestaña, y el reproductor/editor en la misma ventana (una línea por pista de audio con su volumen, silencio y solo; exporta una copia con los ajustes sin recodificar el vídeo; renombrar y eliminar a la papelera). La barra superior muestra si Poro está grabando y los atajos activos.
+- **Tu poro** (hub → «Tu poro»): color de pelo y de cuernos, 14 sombreros, gafas y antifaces, ropa y pinturas, cada cosa con su color. Tu poro sale así en el aviso, en el icono de la bandeja, en los iconos de las ventanas y dentro de la app. Se guarda en `aspecto.toml`.
 - Entrada **«Editar clip»** en el clic derecho de los `.mp4` (en Windows 11, bajo «Mostrar más opciones»).
 - **Ajustes** con interfaz gráfica; todo se guarda en un único `config.toml`.
 

@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-png = { version = "0.18", default-features = false }
 clipmachine-core.workspace = true
 clipmachine-audio.workspace = true
 clipmachine-capture.workspace = true
 clipmachine-voice.workspace = true
+poro-look.workspace = true
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 rfd = { version = "0.15", default-features = false }
 

@@ -1,8 +1,8 @@
-"""Genera assets/poro.png, poro.ico y los iconos BGRA de la bandeja a partir del logo.
+"""Genera assets/poro.png y poro.ico a partir del logo.
 El archivo poro.res que se enlaza en los .exe sale de `rc /fo poro.res poro.rc` (poro.rc apunta a poro.ico);
 el .res que escribe este script es equivalente, pero el versionado es el de rc."""
 import io, struct, sys
-from PIL import Image, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw
 
 src, out = sys.argv[1], sys.argv[2]
 im = Image.open(src).convert("RGB")
@@ -54,14 +54,4 @@ for i, (s, d) in enumerate(pngs, start=1):
     grp += struct.pack("<BBBBHHIH", s % 256, s % 256, 0, 0, 1, 32, len(d), i)
 res += entry(14, 1, grp)
 open(f"{out}/poro.res", "wb").write(res)
-
-# Bandeja: 32x32 BGRA; el estado "sin grabar" va en grises y atenuado.
-t = circle(im, 32)
-def bgra(img):
-    return b"".join(bytes((b, g, r, a)) for r, g, b, a in img.getdata())
-open(f"{out}/tray_on.bgra", "wb").write(bgra(t))
-rgb = ImageEnhance.Color(t.convert("RGB")).enhance(0.0)
-rgb = ImageEnhance.Brightness(rgb).enhance(0.6).convert("RGBA")
-rgb.putalpha(t.getchannel("A"))
-open(f"{out}/tray_off.bgra", "wb").write(bgra(rgb))
 print("ok", len(res))

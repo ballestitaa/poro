@@ -227,7 +227,7 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 
 ## Versión 1.5.0: logo del poro, acento blanco y animaciones
 
-- **Logo**: el poro (`assets/poro.png`, recortado en círculo) sustituye al círculo con la «P». Va como icono de los ejecutables (`poro`, `poro-hub`, `poro-settings`, `poro-setup`, y por tanto accesos directos y desinstalador), como icono de las ventanas de egui, arriba a la izquierda en el hub y los ajustes (redondo) y en la cabecera del instalador. La bandeja usa `assets/tray_on.bgra` (a color, grabando) y `assets/tray_off.bgra` (grises, sin grabar), de 32x32.
+- **Logo**: el poro (`assets/poro.png`, recortado en círculo) sustituye al círculo con la «P». Va como icono de los ejecutables (`poro`, `poro-hub`, `poro-settings`, `poro-setup`, y por tanto accesos directos y desinstalador), como icono de las ventanas de egui, arriba a la izquierda en el hub y los ajustes (redondo) y en la cabecera del instalador. La bandeja usa ese logo a 32x32 (a color grabando, en grises sin grabar), con el aspecto que haya elegido el usuario (ver 2.8.0).
 - Cómo se incrusta el icono: cada crate con ejecutable (`clipmachine-app`, `clipmachine-player`, `clipmachine-ui`, `poro-setup`) tiene un `build.rs` que enlaza `assets/poro.res`. Ese `.res` se compila con `rc /fo poro.res poro.rc` (el `.rc` apunta a `poro.ico`) y va versionado, así no hace falta el SDK de Windows para compilar. `assets/generar_iconos.py` regenera PNG, ICO y BGRA desde la imagen original.
 - **Acento blanco**: `ACCENT` pasa de verde lima a blanco (con texto oscuro encima) en el hub, los ajustes y el instalador. Ya no queda verde lima en la interfaz.
 - **Animaciones ligeras** (egui, sin hilos ni dependencias nuevas; ayudantes `anim` y `mix` en `theme.rs`): transición de color y pulsación en los botones; tarjetas que aparecen con fundido y subida escalonada, se elevan, acercan la miniatura y dibujan el borde al pasar el ratón; estrella con crecimiento; botones de la barra de iconos y filas del panel con barra blanca de selección que crece; fundido al cambiar de página, de juego o de sección de ajustes; interruptores con deslizamiento; tarjetas de calidad con elevación y marca; el punto de «Grabando» late; el logo crece al pasar el ratón; el instalador entra con un pequeño rebote. Mientras algo se anima se pide repintado; en reposo el hub sigue repintando cada 500 ms.
@@ -353,6 +353,15 @@ ADR-013 a ADR-016 en [`DECISIONS.md`](DECISIONS.md). Corrigieron además dos err
 - **Iniciar con Windows** en Ajustes → Clips: la entrada `Run` de HKCU del instalador, aplicada al momento.
 - **Comprobado**: tests; copia editada con un clip sintético (recorte de 5 a 12 s: 7,03 s y una pista); capturas de la biblioteca, el editor y los ajustes. El test `track_list_add_remove_and_persist` falla a veces en paralelo con los otros de GPU y pasa en serie (`--test-threads=1`).
 - **Sin verificar**: con ratón y teclado, el menú «Mover», Ctrl+C y el volumen general; pegar en Discord; activar y desactivar el arranque y reiniciar Windows (si se desactivó desde el Administrador de tareas, el interruptor seguirá saliendo encendido).
+
+## 2.8.0: «Tu poro», personalizar el poro
+
+- **Crate `poro-look`**: `Look` (se guarda en `aspecto.toml`, junto al `.exe`; si falta o no se entiende, el poro de siempre) y las imágenes que salen de él: `poro` (asomado), `logo` (redondo) y `card` (tarjeta del aviso). Los dibujos están en `art.rs`, con trazados de estilo SVG sobre `assets/poro_asomado.png` (ADR-021).
+- **Dónde se ve**: aviso de clip guardado (el sombrero asoma por encima de la tarjeta), poro gigante, icono de la bandeja, iconos de las ventanas del hub y de los ajustes, logo y cabecera del hub. El icono de los `.exe`, los accesos directos y el instalador llevan el poro de siempre: va dentro del ejecutable.
+- **Página «Tu poro»** (`look_ui.rs`): también se abre pulsando el logo o el poro de la cabecera. Guarda sola; la bandeja vigila `aspecto.toml` (cada 2 s) y solo rehace el icono, sin reiniciar la grabación. Los ajustes leen el aspecto al abrirse.
+- **Añadir una pieza**: una variante en la enumeración de `lib.rs` y su dibujo en `art.rs`. Para mirarlas todas: `PORO_LAMINA=<carpeta>` y `cargo test --release -p poro-look -- --ignored`.
+- **Comprobado**: tests (teñir no toca ojos ni lengua, todas las opciones dibujan algo, guardar y deshacer), láminas de todas las piezas, capturas del hub a 1360x860 y 980x600 y la tarjeta del aviso compuesta a 150 %.
+- **Sin verificar**: la página con ratón de verdad, el cambio del icono de la bandeja en marcha, el aviso y el poro gigante personalizados en pantalla y el icono de la ventana en la barra de tareas (si está anclada, Windows puede seguir enseñando el del acceso directo).
 
 ## 2.7.1: repaso de recursos del sistema de grabación
 

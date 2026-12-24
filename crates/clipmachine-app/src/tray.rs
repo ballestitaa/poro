@@ -43,6 +43,8 @@ const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
 const WM_UPDATE_FOUND: u32 = WM_APP + 6;
 /// El borrado automático mandó clips antiguos a la papelera (la cantidad va en `wparam`).
 const WM_RETENTION: u32 = WM_APP + 7;
+/// Cambió `aspecto.toml`.
+const WM_LOOK: u32 = WM_APP + 8;
 static NEW_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 static SETTINGS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -108,16 +110,26 @@ fn spawn_update_watch(hwnd: HWND) {
 
 /// Hilo que vigila `config.toml` y `custom_wakeword.bin`: cuando cambia alguno (la ventana de
 /// ajustes guardó, o el hub entrenó o borró la frase de voz) avisa a la bandeja para que
-/// recargue. Así da igual quién lo cambió.
+/// recargue. Así da igual quién lo cambió. El aspecto del poro (`aspecto.toml`) va aparte: solo
+/// cambia el icono y no reinicia la grabación.
 fn spawn_config_watch(hwnd: HWND, path: PathBuf) {
     let hwnd = hwnd.0 as isize;
     let _ = std::thread::Builder::new().name("config-watch".into()).spawn(move || {
         let custom = clipmachine_voice::Paths::beside_exe().custom_model();
         let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let both = || (stamp(&path), stamp(&custom));
+        let look = poro_look::Look::path();
         let mut last = both();
+        let mut last_look = stamp(&look);
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
+            let now_look = stamp(&look);
+            if now_look != last_look {
+                last_look = now_look;
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_LOOK, WPARAM(0), LPARAM(0));
+                }
+            }
             let now = both();
             if now != last {
                 // Deja que termine de escribirse antes de leerlo.
@@ -196,15 +208,24 @@ fn copy_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
     dst[n] = 0;
 }
 
-const TRAY_ON: &[u8] = include_bytes!("../../../assets/tray_on.bgra");
-const TRAY_OFF: &[u8] = include_bytes!("../../../assets/tray_off.bgra");
+/// Icono de la bandeja (32x32) con el aspecto del usuario. Grabando va a color; sin grabar, en
+/// grises y más oscuro.
+fn make_icon(logo: &poro_look::Image, recording: bool) -> HICON {
+    let mut bgra = logo.rgba.clone();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+        if !recording {
+            let gray = (u32::from(px[2]) * 299 + u32::from(px[1]) * 587 + u32::from(px[0]) * 114) / 1000 * 6 / 10;
+            px[..3].fill(gray as u8);
+        }
+    }
+    let and = vec![0u8; logo.w * logo.h / 8];
+    unsafe { CreateIcon(None, logo.w as i32, logo.h as i32, 1, 32, and.as_ptr(), bgra.as_ptr()).unwrap_or_default() }
+}
 
-/// Icono de la bandeja a partir del logo (32x32 BGRA, generado con `assets/generar_iconos.py`).
-/// Grabando va a color; sin grabar, en grises y más oscuro.
-fn make_icon(bgra: &[u8]) -> HICON {
-    const N: i32 = 32;
-    let and = vec![0u8; (N * N / 8) as usize];
-    unsafe { CreateIcon(None, N, N, 1, 32, and.as_ptr(), bgra.as_ptr()).unwrap_or_default() }
+fn make_icons() -> (HICON, HICON) {
+    let logo = poro_look::logo(&poro_look::Look::load(), 32);
+    (make_icon(&logo, true), make_icon(&logo, false))
 }
 
 impl App {
@@ -243,6 +264,18 @@ impl App {
         copy_wide(&mut nid.szTip, &self.tip());
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    /// El usuario cambió el aspecto del poro: el aviso lo lee cada vez, el icono se rehace.
+    fn look_changed(&mut self) {
+        let old = (self.icon_on, self.icon_off);
+        (self.icon_on, self.icon_off) = make_icons();
+        self.refresh_icon();
+        for icon in [old.0, old.1] {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
         }
     }
 
@@ -543,6 +576,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.reload();
             LRESULT(0)
         }
+        WM_LOOK => {
+            app.look_changed();
+            LRESULT(0)
+        }
         WM_RETENTION => {
             let n = wparam.0;
             let text = if n == 1 { "Se envió 1 clip antiguo a la papelera".to_string() } else { format!("Se enviaron {n} clips antiguos a la papelera") };
@@ -670,13 +707,14 @@ fn main() {
         )
         .unwrap_or_default();
 
+        let (icon_on, icon_off) = make_icons();
         let mut app = Box::new(App {
             hwnd,
             config_path,
             config,
             recorder: None,
-            icon_on: make_icon(TRAY_ON),
-            icon_off: make_icon(TRAY_OFF),
+            icon_on,
+            icon_off,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             hotkey_ok: false,
             game: {
@@ -711,13 +749,12 @@ fn main() {
 mod popup_tests {
     use super::*;
 
-    /// Compone la tarjeta y la guarda como BMP (CLIPMACHINE_POPUP_BMP); después la muestra
-    /// en pantalla un momento y suena el aviso.
+    /// Compone la tarjeta, con un poro disfrazado, y la guarda como BMP (CLIPMACHINE_POPUP_BMP).
     #[test]
     #[ignore]
     fn popup_renders() {
         unsafe {
-            let card = popup::render("Clip guardado", "Últimos 30 s · Rust", "Haz clic para abrirlo", 1.5).expect("tarjeta");
+            let card = popup::render(&poro_look::Look { hat: poro_look::Hat::Wizard, ..Default::default() }, "Clip guardado", "Últimos 30 s · Rust", "Haz clic para abrirlo", 1.5).expect("tarjeta");
             let mut file = b"BM".to_vec();
             file.extend_from_slice(&(54 + card.bgra.len() as u32).to_le_bytes());
             file.extend_from_slice(&[0, 0, 0, 0, 54, 0, 0, 0]);
@@ -729,7 +766,14 @@ mod popup_tests {
             file.extend_from_slice(&[0; 16]);
             file.extend_from_slice(&card.bgra);
             std::fs::write(std::env::var("CLIPMACHINE_POPUP_BMP").unwrap(), file).unwrap();
+        }
+    }
 
+    /// Muestra en pantalla un momento el poro gigante y la tarjeta, y suena el aviso.
+    #[test]
+    #[ignore]
+    fn popup_shows() {
+        unsafe {
             // La broma, en su propio hilo: tiene que terminar sola y poder quedar fuera de la captura.
             assert!(popup::run_giant().expect("poro gigante"), "no se pudo excluir de la captura");
 

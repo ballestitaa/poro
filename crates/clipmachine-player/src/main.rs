@@ -11,6 +11,7 @@ mod edit;
 mod export;
 mod library;
 mod library_ui;
+mod look_ui;
 mod mp4;
 mod theme;
 mod video;
@@ -75,6 +76,7 @@ enum Page {
     Library,
     Favorites,
     Voice,
+    Look,
     Detail,
 }
 
@@ -154,6 +156,8 @@ struct App {
     retrain: Option<std::sync::mpsc::Receiver<Result<clipmachine_voice::custom::Retrained, String>>>,
     /// Página «Tu voz», mientras se está en ella.
     voice: Option<voice_train::VoicePage>,
+    /// Página «Tu poro»; solo existe mientras se ve.
+    look: Option<look_ui::LookPage>,
     peek: egui::TextureHandle,
     hero: egui::TextureHandle,
     layout: library_ui::View,
@@ -359,6 +363,9 @@ impl App {
         self.remember_edit();
         if page != Page::Voice {
             self.voice = None;
+        }
+        if page != Page::Look {
+            self.look = None;
         }
         self.selection.clear();
         self.page = page;
@@ -1621,6 +1628,14 @@ impl eframe::App for App {
                 let fade = self.fade;
                 self.voice_page().show(ctx, fade);
             }
+            Page::Look => {
+                let changed = self.look.get_or_insert_with(|| look_ui::LookPage::new(ctx)).show(ctx, self.fade);
+                if let Some(look) = changed {
+                    self.logo = logo_texture(ctx, &look);
+                    self.peek = theme::peek_texture(ctx, &look);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(window_icon(&look)))));
+                }
+            }
             _ => self.library_page(ctx),
         }
         self.poll_still(ctx);
@@ -1692,13 +1707,14 @@ fn main() -> eframe::Result {
     if hand_over_to_running_hub(&dir, request.as_deref()) {
         return Ok(());
     }
+    let look = poro_look::Look::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Poro — Clips")
             .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([980.0, 600.0])
             .with_drag_and_drop(true)
-            .with_icon(window_icon()),
+            .with_icon(window_icon(&look)),
         ..Default::default()
     };
     eframe::run_native(
@@ -1751,10 +1767,11 @@ fn main() -> eframe::Result {
                     doubts: 0,
                 },
                 settings_child: None,
-                logo: logo_texture(&cc.egui_ctx),
+                logo: logo_texture(&cc.egui_ctx, &look),
                 update: update_state,
                 voice: None,
-                peek: theme::peek_texture(&cc.egui_ctx),
+                look: None,
+                peek: theme::peek_texture(&cc.egui_ctx, &look),
                 hero: theme::hero_texture(&cc.egui_ctx),
                 layout,
                 selection: std::collections::HashSet::new(),

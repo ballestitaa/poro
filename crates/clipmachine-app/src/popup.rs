@@ -1,12 +1,13 @@
 //! Aviso de "clip guardado": una tarjeta con el poro arriba a la derecha, con fundido, que no
-//! roba el foco y al hacer clic abre el editor. El fondo es `assets/popup.png` en una ventana
-//! con transparencia por píxel; el texto se dibuja encima con GDI.
+//! roba el foco y al hacer clic abre el editor. El fondo, con el poro de cada usuario, lo da
+//! `poro_look::card` en una ventana con transparencia por píxel; el texto se dibuja con GDI.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use poro_look::Look;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -46,7 +47,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-const ART: &[u8] = include_bytes!("../../../assets/popup.png");
 /// Ancho de la tarjeta a 96 ppp; el alto sale de la proporción de la imagen.
 const WIDTH: f32 = 390.0;
 
@@ -55,46 +55,21 @@ pub struct Bitmap {
     pub w: i32,
     pub h: i32,
     pub bgra: Vec<u8>,
+    /// Filas de arriba que ocupa el sombrero que sobresale de la tarjeta.
+    pub hat: i32,
 }
 
-/// Píxeles RGBA de un PNG incrustado, con su ancho y su alto.
-fn decode(png: &'static [u8]) -> Option<(Vec<u8>, usize, usize)> {
-    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().ok()?;
-    let mut src = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut src).ok()?;
-    Some((src, info.width as usize, info.height as usize))
-}
-
-/// Reduce la imagen del fondo a `w` píxeles de ancho promediando áreas.
-fn background(w: i32) -> Option<Bitmap> {
-    let (src, sw, sh) = decode(ART)?;
-    let (dw, dh) = (w as usize, (w as usize * sh + sw / 2) / sw);
-    let mut bgra = vec![0u8; dw * dh * 4];
-    for y in 0..dh {
-        let (y0, y1) = (y * sh / dh, ((y + 1) * sh / dh).max(y * sh / dh + 1));
-        for x in 0..dw {
-            let (x0, x1) = (x * sw / dw, ((x + 1) * sw / dw).max(x * sw / dw + 1));
-            let mut sum = [0u32; 4];
-            for sy in y0..y1 {
-                for px in src[(sy * sw + x0) * 4..(sy * sw + x1) * 4].as_chunks::<4>().0 {
-                    let a = u32::from(px[3]);
-                    for c in 0..3 {
-                        sum[c] += u32::from(px[c]) * a / 255;
-                    }
-                    sum[3] += a;
-                }
-            }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let out = &mut bgra[(y * dw + x) * 4..][..4];
-            out.copy_from_slice(&[(sum[2] / n) as u8, (sum[1] / n) as u8, (sum[0] / n) as u8, (sum[3] / n) as u8]);
-        }
+impl Bitmap {
+    fn new(img: &poro_look::Image, hat: i32) -> Self {
+        Self { w: img.w as i32, h: img.h as i32, bgra: img.bgra_premultiplied(), hat }
     }
-    Some(Bitmap { w, h: dh as i32, bgra })
 }
 
 /// Compone la tarjeta: fondo y textos a la derecha del poro.
-pub unsafe fn render(title: &str, subtitle: &str, hint: &str, scale: f32) -> Option<Bitmap> {
-    let mut card = background((WIDTH * scale) as i32)?;
+pub unsafe fn render(look: &Look, title: &str, subtitle: &str, hint: &str, scale: f32) -> Option<Bitmap> {
+    let (art, hat) = poro_look::card(look);
+    let width = (WIDTH * scale) as usize;
+    let mut card = Bitmap::new(&art.reduced(width), (hat * width / art.w) as i32);
     let (w, h) = (card.w, card.h);
     let info = bitmap_info(w, h);
     let mut bits = std::ptr::null_mut();
@@ -120,7 +95,7 @@ pub unsafe fn render(title: &str, subtitle: &str, hint: &str, scale: f32) -> Opt
     };
     // El texto va centrado en vertical: con la pista de clic ocupa tres líneas.
     let block = if hint.is_empty() { 52.0 } else { 74.0 };
-    let top = (h as f32 / scale - block) / 2.0;
+    let top = card.hat as f32 / scale + ((h - card.hat) as f32 / scale - block) / 2.0;
     line(title, 22.0, 700, rgb(30, 55, 82), top);
     line(subtitle, 14.0, 400, rgb(70, 99, 128), top + 32.0);
     if !hint.is_empty() {
@@ -183,10 +158,10 @@ pub fn show(parent: HWND, title: &str, subtitle: &str, clip: Option<PathBuf>) {
     unsafe {
         let scale = GetDpiForSystem() as f32 / 96.0;
         let hint = if clip.is_some() { "Haz clic para abrirlo" } else { "" };
-        let Some(card) = render(title, subtitle, hint, scale) else { return };
-        // Arriba a la derecha, a la altura de la barra de título.
+        let Some(card) = render(&Look::load(), title, subtitle, hint, scale) else { return };
+        // Arriba a la derecha, a la altura de la barra de título (el sombrero queda por encima).
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let home = (screen_w - card.w - (24.0 * scale) as i32, (72.0 * scale) as i32);
+        let home = (screen_w - card.w - (24.0 * scale) as i32, (72.0 * scale) as i32 - card.hat);
         if let Ok(mut c) = CARD.lock() {
             *c = Some(Card { clip, parent: parent.0 as isize, start: Instant::now(), home, scale });
         }
@@ -279,37 +254,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     }
 }
 
-const GIANT: &[u8] = include_bytes!("../../../assets/poro_asomado.png");
-
-/// Amplía el poro hasta `h` píxeles de alto con interpolación bilineal.
-fn enlarge(h: i32) -> Option<Bitmap> {
-    let (src, sw, sh) = decode(GIANT)?;
-    let dh = h as usize;
-    let dw = sw * dh / sh;
-    let mut bgra = vec![0u8; dw * dh * 4];
-    let step = |d: usize, from: usize, to: usize| {
-        let at = ((d as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
-        (at as usize, (at as usize + 1).min(from - 1), at.fract())
-    };
-    for y in 0..dh {
-        let (y0, y1, fy) = step(y, sh, dh);
-        for x in 0..dw {
-            let (x0, x1, fx) = step(x, sw, dw);
-            let mut sum = [0f32; 4];
-            for (sy, sx, k) in [(y0, x0, (1.0 - fy) * (1.0 - fx)), (y0, x1, (1.0 - fy) * fx), (y1, x0, fy * (1.0 - fx)), (y1, x1, fy * fx)] {
-                let p = &src[(sy * sw + sx) * 4..][..4];
-                let a = f32::from(p[3]) / 255.0 * k;
-                for c in 0..3 {
-                    sum[c] += f32::from(p[c]) * a;
-                }
-                sum[3] += 255.0 * a;
-            }
-            bgra[(y * dw + x) * 4..][..4].copy_from_slice(&[sum[2] as u8, sum[1] as u8, sum[0] as u8, sum[3] as u8]);
-        }
-    }
-    Some(Bitmap { w: dw as i32, h, bgra })
-}
-
 /// Broma: un poro tan alto como la pantalla sube desde abajo, mira y se va. Los clics lo
 /// atraviesan y no roba el foco, así que la partida sigue debajo.
 pub fn giant_poro() {
@@ -336,7 +280,10 @@ pub unsafe fn run_giant() -> Option<bool> {
     const STAY: f32 = 0.9;
     const LEAVE: f32 = 0.3;
     let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let poro = enlarge(sh)?;
+    // Con sombrero también cabe entero.
+    let look = Look::load();
+    let scale = sh as f32 / poro_look::poro(&look, 1.0).h as f32;
+    let poro = Bitmap::new(&poro_look::poro(&look, scale), 0);
     let x = (sw - poro.w) / 2;
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
